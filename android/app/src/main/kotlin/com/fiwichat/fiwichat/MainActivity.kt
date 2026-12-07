@@ -19,6 +19,7 @@ import java.net.Inet4Address
 import android.os.Build
 import android.provider.Settings
 import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSuggestion
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pManager
 import androidx.core.content.FileProvider
@@ -106,6 +107,36 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /**
+     * Enregistre le Wi-Fi du routeur dans le téléphone : il s'y connectera tout
+     * seul dès qu'il sera à portée. Android 11+ : une fenêtre demande « Enregistrer
+     * ce réseau ? ». Android 10 : le téléphone propose une notification.
+     * Réponses : "dialog", "suggested", "error".
+     */
+    private fun rememberWifi(ssid: String, password: String): String {
+        if (ssid.isEmpty()) return "error"
+        return try {
+            val b = WifiNetworkSuggestion.Builder().setSsid(ssid)
+            if (password.isNotEmpty()) b.setWpa2Passphrase(password)
+            val suggestion = b.build()
+            if (Build.VERSION.SDK_INT >= 30) {
+                val i = Intent(Settings.ACTION_WIFI_ADD_NETWORKS).apply {
+                    putParcelableArrayListExtra(Settings.EXTRA_WIFI_NETWORK_LIST, arrayListOf(suggestion))
+                }
+                startActivity(i)
+                "dialog"
+            } else {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val code = wm.addNetworkSuggestions(listOf(suggestion))
+                if (code == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS ||
+                    code == WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_ADD_DUPLICATE
+                ) "suggested" else "error"
+            }
+        } catch (e: Exception) {
+            "error"
+        }
+    }
+
     /** Le Wi-Fi auquel ce téléphone est connecté (nom, internet ou pas, adresse du routeur). */
     @Suppress("DEPRECATION")
     private fun wifiInfo(): Map<String, Any?> {
@@ -117,6 +148,12 @@ class MainActivity : FlutterActivity() {
             if (raw != null && raw != "<unknown ssid>" && raw != WifiManager.UNKNOWN_SSID) {
                 ssid = raw.removeSurrounding("\"")
             }
+        } catch (e: Exception) {
+        }
+        var rssi: Int? = null
+        try {
+            val r = wm?.connectionInfo?.rssi
+            if (r != null && r > -127 && r < 0) rssi = r
         } catch (e: Exception) {
         }
         var gateway: String? = null
@@ -139,6 +176,7 @@ class MainActivity : FlutterActivity() {
             "internet" to wifiHasInternet(),
             "stayOnWifi" to boundToWifi,
             "gateway" to gateway,
+            "rssi" to rssi,
         )
     }
 
@@ -156,6 +194,9 @@ class MainActivity : FlutterActivity() {
                     "getApkPath" -> result.success(applicationInfo.sourceDir)
                     "radioStatus" -> result.success(radioStatus())
                     "wifiInfo" -> result.success(wifiInfo())
+                    "rememberWifi" -> result.success(
+                        rememberWifi(call.argument<String>("ssid") ?: "", call.argument<String>("password") ?: "")
+                    )
                     "appVersion" -> result.success(appVersion())
                     "shareDir" -> result.success(File(cacheDir, "share").apply { mkdirs() }.absolutePath)
                     "mediaDir" -> result.success(File(filesDir, "media").apply { mkdirs() }.absolutePath)

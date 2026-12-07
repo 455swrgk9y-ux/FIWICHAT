@@ -25,14 +25,89 @@ class LanLink implements Link {
   @override
   String get kind => 'wifi';
 
+  // Une seule connexion TCP gardée ouverte vers ce voisin : beaucoup plus
+  // rapide qu'une nouvelle connexion par message (photos, vocaux…).
+  Socket? _sock;
+  bool _connecting = false;
+  final List<String> _pending = [];
+  Timer? _idle;
+
+  /// Nombre de connexions ouvertes vers ce voisin depuis le début (tests).
+  int connects = 0;
+
+  bool get connected => _sock != null;
+
   @override
   void send(String frame) {
+    final s = _sock;
+    if (s != null) {
+      try {
+        s.write('$frame\n');
+        _keepAlive();
+        return;
+      } catch (_) {
+        _drop(s);
+      }
+    }
+    _pending.add(frame);
+    if (_pending.length > 400) _pending.removeAt(0);
+    _connect();
+  }
+
+  void _connect() {
+    if (_connecting) return;
+    _connecting = true;
     Socket.connect(address, kChatPort, timeout: const Duration(seconds: 4))
         .then((s) {
-          s.write('$frame\n');
-          return s.flush().then((_) => s.close());
+          connects++;
+          try {
+            s.setOption(SocketOption.tcpNoDelay, true);
+          } catch (_) {}
+          _sock = s;
+          // Le voisin n'envoie rien sur cette connexion : on écoute seulement
+          // pour savoir quand elle se ferme.
+          s.listen(
+            (_) {},
+            onDone: () => _drop(s),
+            onError: (_) => _drop(s),
+            cancelOnError: true,
+          );
+          s.done.catchError((_) {}).whenComplete(() => _drop(s));
+          final waiting = List.of(_pending);
+          _pending.clear();
+          for (final f in waiting) {
+            s.write('$f\n');
+          }
+          _keepAlive();
         })
-        .catchError((_) {});
+        .catchError((_) {
+          _pending.clear();
+        })
+        .whenComplete(() => _connecting = false);
+  }
+
+  /// Ferme la connexion après 45 s sans message (elle se rouvre toute seule).
+  void _keepAlive() {
+    _idle?.cancel();
+    _idle = Timer(const Duration(seconds: 45), close);
+  }
+
+  void _drop(Socket s) {
+    if (_sock != s) return;
+    _sock = null;
+    _idle?.cancel();
+    try {
+      s.destroy();
+    } catch (_) {}
+  }
+
+  /// Ferme la connexion (voisin parti ou inactif).
+  void close() {
+    final s = _sock;
+    if (s == null) return;
+    _sock = null;
+    _idle?.cancel();
+    s.flush().catchError((_) {}).whenComplete(() => s.destroy());
   }
 }
 
@@ -57,6 +132,11 @@ class LanTransport {
   /// Depuis quand ce téléphone est sur un Wi-Fi sans y trouver personne
   /// (null = il a trouvé quelqu'un, ou il n'est sur aucun Wi-Fi).
   DateTime? aloneSince;
+
+  /// Adresses de téléphones FIWICHAT présentés par nos voisins (avec la date
+  /// d'expiration) : on les appelle directement, même sur un autre réseau
+  /// relié (plusieurs routeurs branchés ensemble).
+  final Map<String, DateTime> hints = {};
 
   /// Nombre de « tours d'appel » adresse par adresse déjà faits (pour les tests).
   int sweeps = 0;
@@ -100,6 +180,7 @@ class LanTransport {
         }
         final b = m['build'];
         if (b is int) onPeerBuild?.call(dg.address, b);
+        _learnPeers(m['peers']);
       } catch (_) {}
     });
     _startTimer();
@@ -127,6 +208,9 @@ class LanTransport {
 
   Future<void> stop() async {
     _timer?.cancel();
+    for (final l in mesh.links.values.whereType<LanLink>()) {
+      l.close();
+    }
     _udp?.close();
     await _server?.close();
   }
@@ -163,8 +247,29 @@ class LanTransport {
       'node': _tag,
       'port': kChatPort,
       if (myBuild != null) 'build': myBuild,
+      // Les voisins que je connais : ceux qui sont sur un autre réseau relié
+      // à celui-ci pourront les appeler directement.
+      'peers': mesh.links.values
+          .whereType<LanLink>()
+          .take(16)
+          .map((l) => l.address.address)
+          .toList(),
     }),
   );
+
+  void _learnPeers(Object? list) {
+    if (list is! List) return;
+    final until = DateTime.now().add(const Duration(minutes: 5));
+    for (final ip in list.take(16)) {
+      if (ip is! String) continue;
+      final a = InternetAddress.tryParse(ip);
+      if (a == null || a.type != InternetAddressType.IPv4) continue;
+      if (myAddresses.contains(ip) || !isRouterAddress('wlan', ip)) continue;
+      if (mesh.links.containsKey('lan:$ip')) continue;
+      if (hints.length >= 64 && !hints.containsKey(ip)) continue;
+      hints[ip] = until;
+    }
+  }
 
   void _sendBeacon(Iterable<InternetAddress> to) {
     final data = _beacon;
@@ -198,11 +303,18 @@ class LanTransport {
   }
 
   void _beat() {
-    if (_tick++ % 5 == 0) _refreshAddresses();
+    if (_tick++ % 2 == 0) _refreshAddresses();
     // Aussi directement à chaque voisin déjà connu : ainsi on reste reliés même
     // si le routeur bloque les signaux « à tout le monde ».
     final known = mesh.links.values.whereType<LanLink>().map((l) => l.address);
-    _sendBeacon({..._targets, ..._extraTargets, ...known});
+    final now0 = DateTime.now();
+    hints.removeWhere((ip, until) => until.isBefore(now0));
+    _sendBeacon({
+      ..._targets,
+      ..._extraTargets,
+      ...known,
+      ...hints.keys.map(InternetAddress.new),
+    });
     // Personne trouvé : appel adresse par adresse toutes les ~30 s ;
     // sinon toutes les ~3 min pour trouver ceux que le routeur cache.
     final every = peerCount == 0 ? 10 : 60;
@@ -212,6 +324,7 @@ class LanTransport {
     for (final l in mesh.links.values.whereType<LanLink>().toList()) {
       if (!l.manual &&
           now.difference(l.lastSeen) > const Duration(seconds: 15)) {
+        l.close();
         mesh.removeLink(l.key);
       }
     }
@@ -240,7 +353,16 @@ class LanTransport {
       }
     } catch (_) {}
     myAddresses = mine;
+    final changed =
+        router.isNotEmpty &&
+        (router.length != routerAddresses.length ||
+            router.any((a) => !routerAddresses.contains(a)));
     routerAddresses = router;
+    // Nouveau Wi-Fi : on appelle tout le monde tout de suite, sans attendre.
+    if (changed && _udp != null) {
+      aloneSince = null;
+      sweep();
+    }
     _targets = targets.map(InternetAddress.new).toList();
   }
 

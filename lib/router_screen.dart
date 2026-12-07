@@ -202,6 +202,10 @@ class _RouterScreenState extends State<RouterScreen> {
                   'réseau, avec le même nom et le même mot de passe Wi-Fi.',
                 ),
                 _Tip(
+                  'Plusieurs routeurs reliés par câble, même avec des réseaux différents : '
+                  'FIWICHAT les traverse, car chaque téléphone présente ses voisins aux autres.',
+                ),
+                _Tip(
                   'Borne d\'extérieur (« outdoor ») : jusqu\'à 100 à 300 m dehors. Deux bornes '
                   'en « pont » (point à point) peuvent relier deux lieux à plusieurs kilomètres.',
                 ),
@@ -251,6 +255,12 @@ class _RouterScreenState extends State<RouterScreen> {
             ? 'Recherche des autres téléphones FIWICHAT sur ce Wi-Fi…'
             : '$n téléphone${n > 1 ? 's' : ''} FIWICHAT trouvé${n > 1 ? 's' : ''} sur ce Wi-Fi.',
       );
+      final q = w.signalLabel;
+      if (q != null) {
+        lines.add(
+          'Signal : $q${q == 'Faible' || q == 'Moyen' ? ' — rapproche-toi du routeur, mets-le en hauteur, ou ajoute un répéteur.' : '.'}',
+        );
+      }
       if (w.known && !w.internet) {
         lines.add(
           'Ce Wi-Fi n\'a pas internet : c\'est normal, FIWICHAT n\'en a pas besoin.',
@@ -366,6 +376,34 @@ class _RouterScreenState extends State<RouterScreen> {
                 'Les autres ouvrent l\'appareil photo et visent ce code : leur téléphone '
                 'propose de se connecter. Ensuite ils ouvrent FIWICHAT.',
                 textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 8),
+              Center(
+                child: FilledButton.tonalIcon(
+                  key: const Key('router-remember'),
+                  onPressed: () async {
+                    final res = await rememberWifi(r.ssid, r.password);
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(switch (res) {
+                          'dialog' => 'Accepte « Enregistrer » : ce téléphone se connectera tout seul à ce Wi-Fi.',
+                          'suggested' => 'C\'est noté : accepte la notification d\'Android si elle s\'affiche.',
+                          _ => 'Impossible ici : connecte-toi au Wi-Fi depuis les réglages du téléphone.',
+                        }),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.wifi_password),
+                  label: const Text('Se connecter tout seul à ce Wi-Fi'),
+                ),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Ce téléphone rejoindra ce Wi-Fi automatiquement dès qu\'il sera à portée, '
+                'même après un redémarrage.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13),
               ),
               Center(
                 child: TextButton.icon(
