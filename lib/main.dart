@@ -18,6 +18,8 @@ import 'settings.dart';
 import 'vault.dart';
 import 'updates.dart';
 import 'voice.dart';
+import 'router.dart';
+import 'router_screen.dart';
 import 'transport_lan.dart';
 import 'transport_nearby.dart';
 
@@ -82,6 +84,15 @@ class AppServices {
 
   /// État des radios (Bluetooth, Wi-Fi, localisation), relu toutes les 5 s.
   final radios = ValueNotifier<RadioStatus>(const RadioStatus());
+
+  /// Le Wi-Fi du téléphone (box, routeur…), relu toutes les 5 s.
+  final wifi = ValueNotifier<WifiInfo>(const WifiInfo());
+
+  /// Vrai quand le routeur semble bloquer les échanges entre téléphones.
+  final routerAlert = ValueNotifier<bool>(false);
+
+  /// L'utilisateur a fermé l'alerte « routeur » (jusqu'au prochain démarrage).
+  bool routerAlertDismissed = false;
 
   /// Vrai s'il manque une autorisation pour le Bluetooth (appareils à proximité).
   final permsMissing = ValueNotifier<bool>(false);
@@ -216,6 +227,13 @@ class AppServices {
     if (Platform.isAndroid) await nearby.checkPermissions();
     radios.value = now;
     permsMissing.value = nearby.missing.isNotEmpty;
+    wifi.value = await WifiInfo.read();
+    routerAlert.value =
+        !routerAlertDismissed &&
+        isolationSuspected(
+          aloneOnWifiSince: lan.aloneSince,
+          nearbyPhones: mesh.linkCount('proche'),
+        );
     if (!now.known) return;
     // Une radio allumée OU éteinte : on relance la recherche. Wi-Fi coupé =
     // FIWICHAT continue tout seul par Bluetooth.
@@ -467,6 +485,7 @@ class HomeScreen extends StatelessWidget {
                   MaterialPageRoute(
                     builder: (ctx) => SettingsScreen(
                       encrypted: services.vault?.encrypted ?? false,
+                      onRouter: () => openRouterScreen(ctx, services),
                       onShowIntro: () => Navigator.of(ctx).push(
                         MaterialPageRoute(
                           builder: (c2) => OnboardingScreen(
@@ -518,6 +537,7 @@ class HomeScreen extends StatelessWidget {
               ),
               _UpdateBanner(services: services),
               _RadiosBanner(services: services),
+              _RouterAlert(services: services),
               if (mesh.nameUsedByOther(mesh.myName))
                 Card(
                   margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
@@ -752,6 +772,59 @@ class _UpdateBanner extends StatelessWidget {
 }
 
 /// Bandeau sur l'accueil quand une radio utile est éteinte.
+/// Prévient quand le routeur Wi-Fi semble bloquer les échanges entre téléphones.
+class _RouterAlert extends StatelessWidget {
+  const _RouterAlert({required this.services});
+  final AppServices services;
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
+    valueListenable: services.routerAlert,
+    builder: (context, on, _) {
+      if (!on) return const SizedBox.shrink();
+      final ssid = services.wifi.value.ssid;
+      return Card(
+        key: const Key('router-alert'),
+        margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+        color: Theme.of(context).colorScheme.tertiaryContainer,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Personne trouvé sur ${ssid != null ? 'le Wi-Fi « $ssid »' : 'ce Wi-Fi'}',
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Des téléphones sont à côté (Bluetooth). S\'ils sont sur le même Wi-Fi, '
+                'le routeur bloque peut-être les échanges.',
+              ),
+              OverflowBar(
+                alignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: () {
+                      services.routerAlertDismissed = true;
+                      services.routerAlert.value = false;
+                    },
+                    child: const Text('Plus tard'),
+                  ),
+                  FilledButton.tonal(
+                    key: const Key('router-alert-fix'),
+                    onPressed: () => openRouterScreen(context, services),
+                    child: const Text('Comment régler'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+}
+
 class _RadiosBanner extends StatelessWidget {
   const _RadiosBanner({required this.services});
   final AppServices services;
@@ -862,11 +935,20 @@ class ConnectionsScreen extends StatelessWidget {
                   icon: Icons.wifi,
                   title: 'Wi-Fi (même réseau)',
                   detail:
-                      'Téléphones sur la même box, sur le partage de connexion d\'un '
-                      'téléphone, ou sur le Wi-Fi FIWICHAT.',
+                      'Téléphones sur la même box ou le même routeur (même sans internet), '
+                      'sur le partage de connexion d\'un téléphone, ou sur le Wi-Fi FIWICHAT.',
                   on: r.wifiOn,
                   count: mesh.linkCount('wifi'),
                   fix: 'wifi',
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: OutlinedButton.icon(
+                    key: const Key('open-router'),
+                    onPressed: () => openRouterScreen(context, services),
+                    icon: const Icon(Icons.router_outlined),
+                    label: const Text('Utiliser un routeur Wi-Fi pour aller plus loin'),
+                  ),
                 ),
                 _RadioRow(
                   icon: Icons.bluetooth,

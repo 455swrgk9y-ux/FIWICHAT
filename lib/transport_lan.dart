@@ -1,6 +1,9 @@
 // FIWICHAT - transport "même Wi-Fi" : téléphones sur la même box ou le même point d'accès.
 //  * Découverte : un petit signal UDP "je suis là" toutes les 3 s (port 45454).
 //  * Paquets : connexion TCP directe vers le voisin (port 45455), une ligne JSON par paquet.
+//  * Routeur Wi-Fi : certains routeurs bloquent les signaux « à tout le monde ».
+//    Quand personne n'est trouvé, FIWICHAT envoie aussi son signal à chaque
+//    adresse du réseau, une par une (254 petits paquets, toutes les 30 s).
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -44,6 +47,20 @@ class LanTransport {
   final Set<InternetAddress> _extraTargets = {};
   List<String> myAddresses = [];
 
+  /// Mes adresses sur un vrai réseau Wi-Fi (box, routeur, partage de connexion),
+  /// sans le Wi-Fi FIWICHAT invité (192.168.49.x) ni le réseau mobile.
+  List<String> routerAddresses = [];
+
+  /// Nombre de téléphones FIWICHAT trouvés par le Wi-Fi.
+  int get peerCount => mesh.links.values.whereType<LanLink>().length;
+
+  /// Depuis quand ce téléphone est sur un Wi-Fi sans y trouver personne
+  /// (null = il a trouvé quelqu'un, ou il n'est sur aucun Wi-Fi).
+  DateTime? aloneSince;
+
+  /// Nombre de « tours d'appel » adresse par adresse déjà faits (pour les tests).
+  int sweeps = 0;
+
   /// Mon numéro de version, annoncé aux voisins (pour les mises à jour sans internet).
   int? myBuild;
 
@@ -74,7 +91,13 @@ class LanTransport {
       try {
         final m = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
         if (m['app'] != kAppTag || m['node'] == _tag) return;
+        final isNew = !mesh.links.containsKey('lan:${dg.address.address}');
         _touch(dg.address);
+        // Nouveau voisin : on lui répond tout de suite, directement, au cas où
+        // le routeur ne laisse pas passer nos signaux « à tout le monde ».
+        if (isNew && !myAddresses.contains(dg.address.address)) {
+          _sendBeacon([dg.address]);
+        }
         final b = m['build'];
         if (b is int) onPeerBuild?.call(dg.address, b);
       } catch (_) {}
@@ -134,21 +157,56 @@ class LanTransport {
         );
   }
 
-  void _beat() {
-    if (_tick++ % 5 == 0) _refreshAddresses();
-    final data = utf8.encode(
-      jsonEncode({
-        'app': kAppTag,
-        'node': _tag,
-        'port': kChatPort,
-        if (myBuild != null) 'build': myBuild,
-      }),
-    );
-    for (final t in [..._targets, ..._extraTargets]) {
+  List<int> get _beacon => utf8.encode(
+    jsonEncode({
+      'app': kAppTag,
+      'node': _tag,
+      'port': kChatPort,
+      if (myBuild != null) 'build': myBuild,
+    }),
+  );
+
+  void _sendBeacon(Iterable<InternetAddress> to) {
+    final data = _beacon;
+    for (final t in to) {
       try {
         _udp?.send(data, t, kDiscoveryPort);
       } catch (_) {}
     }
+  }
+
+  /// Toutes les adresses voisines (x.y.z.1 à x.y.z.254) de mes réseaux Wi-Fi.
+  List<InternetAddress> sweepTargets() {
+    final out = <InternetAddress>[];
+    for (final mine in routerAddresses) {
+      final p = mine.split('.');
+      if (p.length != 4) continue;
+      for (var i = 1; i < 255; i++) {
+        final ip = '${p[0]}.${p[1]}.${p[2]}.$i';
+        if (ip != mine) out.add(InternetAddress(ip));
+      }
+    }
+    return out;
+  }
+
+  /// Envoie le signal à chaque adresse du réseau, une par une.
+  void sweep() {
+    final targets = sweepTargets();
+    if (targets.isEmpty) return;
+    sweeps++;
+    _sendBeacon(targets);
+  }
+
+  void _beat() {
+    if (_tick++ % 5 == 0) _refreshAddresses();
+    // Aussi directement à chaque voisin déjà connu : ainsi on reste reliés même
+    // si le routeur bloque les signaux « à tout le monde ».
+    final known = mesh.links.values.whereType<LanLink>().map((l) => l.address);
+    _sendBeacon({..._targets, ..._extraTargets, ...known});
+    // Personne trouvé : appel adresse par adresse toutes les ~30 s ;
+    // sinon toutes les ~3 min pour trouver ceux que le routeur cache.
+    final every = peerCount == 0 ? 10 : 60;
+    if (_tick % every == 1) sweep();
     // Oublie les voisins qui ne donnent plus signe de vie.
     final now = DateTime.now();
     for (final l in mesh.links.values.whereType<LanLink>().toList()) {
@@ -157,11 +215,17 @@ class LanTransport {
         mesh.removeLink(l.key);
       }
     }
+    if (routerAddresses.isEmpty || peerCount > 0) {
+      aloneSince = null;
+    } else {
+      aloneSince ??= now;
+    }
   }
 
   Future<void> _refreshAddresses() async {
     final targets = <String>{'255.255.255.255'};
     final mine = <String>[];
+    final router = <String>[];
     try {
       for (final iface in await NetworkInterface.list(
         type: InternetAddressType.IPv4,
@@ -171,10 +235,12 @@ class LanTransport {
           mine.add(a.address);
           final p = a.address.split('.');
           if (p.length == 4) targets.add('${p[0]}.${p[1]}.${p[2]}.255');
+          if (isRouterAddress(iface.name, a.address)) router.add(a.address);
         }
       }
     } catch (_) {}
     myAddresses = mine;
+    routerAddresses = router;
     _targets = targets.map(InternetAddress.new).toList();
   }
 
@@ -187,4 +253,20 @@ class LanTransport {
     _beat();
     return true;
   }
+}
+
+/// Vrai pour une adresse sur un vrai réseau Wi-Fi local (box, routeur,
+/// partage de connexion), faux pour le réseau mobile, le Wi-Fi FIWICHAT
+/// invité (192.168.49.x) ou une adresse publique.
+bool isRouterAddress(String iface, String ip) {
+  final n = iface.toLowerCase();
+  const mobile = ['rmnet', 'ccmni', 'pdp', 'v4-', 'tun', 'ppp', 'dummy', 'p2p'];
+  if (mobile.any(n.startsWith)) return false;
+  final p = ip.split('.').map(int.tryParse).toList();
+  if (p.length != 4 || p.contains(null)) return false;
+  final a = p[0]!, b = p[1]!;
+  if (a == 192 && b == 168) return p[2] != 49;
+  if (a == 10) return true;
+  if (a == 172 && b >= 16 && b <= 31) return true;
+  return false;
 }

@@ -485,11 +485,19 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 // ======================= Réglages =======================
 
 class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key, this.encrypted = true, this.onShowIntro});
+  const SettingsScreen({
+    super.key,
+    this.encrypted = true,
+    this.onShowIntro,
+    this.onRouter,
+  });
 
   /// Vrai si l'historique est chiffré sur ce téléphone.
   final bool encrypted;
   final VoidCallback? onShowIntro;
+
+  /// Ouvre l'écran « Utiliser un routeur Wi-Fi ».
+  final VoidCallback? onRouter;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -573,6 +581,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 AppConfig.locked.value = true;
               },
             ),
+          const Divider(height: 32),
+          const _Header('Portée'),
+          ListTile(
+            key: const Key('settings-router'),
+            leading: Icon(Icons.router_outlined, color: scheme.primary),
+            title: const Text('Utiliser un routeur Wi-Fi'),
+            subtitle: const Text(
+              'Une box, même sans internet, relie tous les téléphones de son Wi-Fi. '
+              'Guide, QR code du Wi-Fi et idées pour aller plus loin.',
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: widget.onRouter,
+          ),
           const Divider(height: 32),
           const _Header('Ta protection'),
           _Shield(

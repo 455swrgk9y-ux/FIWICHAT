@@ -9,7 +9,13 @@ import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
+import android.os.Handler
+import java.net.Inet4Address
 import android.os.Build
 import android.provider.Settings
 import android.net.wifi.WifiManager
@@ -33,8 +39,112 @@ class MainActivity : FlutterActivity() {
     private var p2pManager: WifiP2pManager? = null
     private var p2pChannel: WifiP2pManager.Channel? = null
 
+    // ---- Routeur Wi-Fi sans internet ----
+    // Quand le Wi-Fi n'a pas internet et que les données mobiles sont allumées,
+    // Android envoie tout par le réseau mobile : les téléphones du même routeur
+    // ne se trouveraient plus. FIWICHAT reste alors accroché au Wi-Fi.
+    private var wifiNetwork: Network? = null
+    private var wifiCaps: NetworkCapabilities? = null
+    private var boundToWifi = false
+    private var guestOpen = false
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+
+    private fun connectivity(): ConnectivityManager? =
+        getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
+    private fun watchWifi() {
+        if (wifiCallback != null) return
+        val cm = connectivity() ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                wifiNetwork = network
+                updateBinding()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                wifiNetwork = network
+                wifiCaps = caps
+                updateBinding()
+            }
+
+            override fun onLost(network: Network) {
+                if (network == wifiNetwork) {
+                    wifiNetwork = null
+                    wifiCaps = null
+                }
+                updateBinding()
+            }
+        }
+        try {
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(req, cb, Handler(mainLooper))
+            wifiCallback = cb
+        } catch (e: Exception) {
+            // Pas grave : FIWICHAT marche quand même dans la plupart des cas.
+        }
+    }
+
+    private fun wifiHasInternet(): Boolean =
+        wifiCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+
+    private fun updateBinding() {
+        val cm = connectivity() ?: return
+        val wifi = wifiNetwork
+        val want = wifi != null && !wifiHasInternet() && cm.activeNetwork != wifi && !guestOpen
+        try {
+            if (want && cm.boundNetworkForProcess != wifi) {
+                boundToWifi = cm.bindProcessToNetwork(wifi)
+            } else if (!want && boundToWifi) {
+                cm.bindProcessToNetwork(null)
+                boundToWifi = false
+            }
+        } catch (e: Exception) {
+            boundToWifi = false
+        }
+    }
+
+    /** Le Wi-Fi auquel ce téléphone est connecté (nom, internet ou pas, adresse du routeur). */
+    @Suppress("DEPRECATION")
+    private fun wifiInfo(): Map<String, Any?> {
+        val wifi = wifiNetwork
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        var ssid: String? = null
+        try {
+            val raw = wm?.connectionInfo?.ssid
+            if (raw != null && raw != "<unknown ssid>" && raw != WifiManager.UNKNOWN_SSID) {
+                ssid = raw.removeSurrounding("\"")
+            }
+        } catch (e: Exception) {
+        }
+        var gateway: String? = null
+        try {
+            val lp = if (wifi != null) connectivity()?.getLinkProperties(wifi) else null
+            gateway = lp?.routes
+                ?.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
+                ?.gateway?.hostAddress
+            if (gateway == null) {
+                val g = wm?.dhcpInfo?.gateway ?: 0
+                if (g != 0) {
+                    gateway = "${g and 0xff}.${(g shr 8) and 0xff}.${(g shr 16) and 0xff}.${(g shr 24) and 0xff}"
+                }
+            }
+        } catch (e: Exception) {
+        }
+        return mapOf(
+            "connected" to (wifi != null),
+            "ssid" to ssid,
+            "internet" to wifiHasInternet(),
+            "stayOnWifi" to boundToWifi,
+            "gateway" to gateway,
+        )
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        watchWifi()
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "fiwichat/wifi")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -45,6 +155,7 @@ class MainActivity : FlutterActivity() {
                     "startGuestHotspot" -> startGuestHotspot(result)
                     "getApkPath" -> result.success(applicationInfo.sourceDir)
                     "radioStatus" -> result.success(radioStatus())
+                    "wifiInfo" -> result.success(wifiInfo())
                     "appVersion" -> result.success(appVersion())
                     "shareDir" -> result.success(File(cacheDir, "share").apply { mkdirs() }.absolutePath)
                     "mediaDir" -> result.success(File(filesDir, "media").apply { mkdirs() }.absolutePath)
@@ -238,6 +349,9 @@ class MainActivity : FlutterActivity() {
                 override fun onSuccess() {
                     if (answered) return
                     answered = true
+                    // Le Wi-Fi FIWICHAT invité passe par une autre carte : on ne force plus le routeur.
+                    guestOpen = true
+                    updateBinding()
                     result.success(
                         mapOf("ssid" to GUEST_SSID, "password" to password, "ip" to GROUP_OWNER_IP)
                     )
@@ -328,6 +442,8 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun stopGuestHotspot() {
+        guestOpen = false
+        updateBinding()
         val p2p = ensureP2p() ?: return
         p2p.first.removeGroup(p2p.second, null)
     }
@@ -337,6 +453,11 @@ class MainActivity : FlutterActivity() {
         stopService(Intent(this, KeepAliveService::class.java))
         stopGuestHotspot()
         multicastLock?.release()
+        try {
+            wifiCallback?.let { connectivity()?.unregisterNetworkCallback(it) }
+            if (boundToWifi) connectivity()?.bindProcessToNetwork(null)
+        } catch (e: Exception) {
+        }
         super.onDestroy()
     }
 }
