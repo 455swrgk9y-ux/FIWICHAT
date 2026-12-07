@@ -291,7 +291,8 @@ class MeshNode {
       if (link.kind == 'invite') {
         // La page invité ne sait pas demander : on lui apporte directement
         // les derniers messages du salon et les messages privés en route.
-        _pace(link.key, _catchUpFor(since: _windowStart(), have: const {}));
+        final all = _catchUpFor(since: _windowStart(), have: const {});
+        _pace(link.key, all.sublist(all.length > 150 ? all.length - 150 : 0));
       } else {
         link.send(_synFrame());
       }
@@ -393,7 +394,10 @@ class MeshNode {
     final start = _windowStart();
     var since = DateTime.fromMillisecondsSinceEpoch(rawSince);
     if (since.isBefore(start)) since = start;
-    final have = {for (final h in rawHave) if (h is String) h};
+    final have = {
+      for (final h in rawHave)
+        if (h is String) h,
+    };
     _pace(fromLink, _catchUpFor(since: since, have: have));
   }
 
@@ -406,7 +410,8 @@ class MeshNode {
     for (final m in conversations[kGroupId] ?? const <ChatMessage>[]) {
       final mid = m.mid, sig = m.sig;
       if (mid == null || sig == null || m.time.isBefore(since)) continue;
-      if (have.contains(_short(mid)) || _tooOld(m.time.millisecondsSinceEpoch)) {
+      if (have.contains(_short(mid)) ||
+          _tooOld(m.time.millisecondsSinceEpoch)) {
         continue;
       }
       out.add((
@@ -567,9 +572,20 @@ class MeshNode {
   void _flood(String frame, {String? except}) {
     final bulk = frame.startsWith('{"t":"fc"');
     final now = DateTime.now();
+    final fromNet = except == null ? null : lanNet(except);
     for (final l in links.values.toList()) {
       if (l.key == except) continue;
       if (bulk && _skipBulk(l, now)) continue;
+      // Morceau de photo reçu d'un voisin du même routeur : les autres
+      // voisins de ce routeur l'ont déjà reçu directement de lui. Le refaire
+      // suivre ne ferait qu'encombrer le Wi-Fi (s'il en manque, ils le
+      // redemandent).
+      if (bulk &&
+          fromNet != null &&
+          lanNet(l.key) == fromNet &&
+          !_askedBy(frame, l.key, now)) {
+        continue;
+      }
       try {
         l.send(frame);
       } catch (_) {}
@@ -584,9 +600,21 @@ class MeshNode {
     // bloquer les messages pendant un envoi.
     final isChunk =
         frame.length > 12 && frame.substring(0, 12).contains('"fc"');
-    if (frame.length > kMaxFrame ||
-        !(isChunk ? _allowChunk(fromLink) : _allow(fromLink))) {
+    if (frame.length > kMaxFrame) {
       dropped++;
+      return;
+    }
+    // Copie d'un paquet déjà reçu par un autre chemin (très courant quand
+    // tout le monde est sur le même routeur) : ignorée tout de suite, sans
+    // compter dans la limite anti-spam du voisin.
+    final head = _idHead.firstMatch(
+      frame.length > 90 ? frame.substring(0, 90) : frame,
+    );
+    if (head != null && _seen.contains(head[1]) && !frame.contains('"ann"')) {
+      return;
+    }
+    if (!(isChunk ? _allowChunk(fromLink) : _allow(fromLink))) {
+      _dropFrom(fromLink);
       return;
     }
     Map<String, dynamic> p;
@@ -619,7 +647,7 @@ class MeshNode {
       'grp' => _onGroup(p),
       'dm' => _onPrivate(p),
       'fc' => _onChunk(p),
-      'fneed' => _onNeed(p),
+      'fneed' => _onNeed(p, fromLink),
       _ => false,
     };
     _catchingUp = false;
@@ -630,6 +658,29 @@ class MeshNode {
       p['h'] = hops + 1;
       _flood(jsonEncode(p), except: fromLink);
     }
+  }
+
+  static final _idHead = RegExp(r'"id":"([^"]{1,40})"');
+  final Map<String, DateTime> _resyncAt = {};
+
+  /// Paquet refusé (voisin trop bavard) : dans 4 s, petit rattrapage avec ce
+  /// voisin pour récupérer ce qui a été refusé (au plus une fois toutes les 10 s).
+  void _dropFrom(String linkKey) {
+    dropped++;
+    if (!links.containsKey(linkKey)) return;
+    final now = DateTime.now();
+    final last = _resyncAt[linkKey];
+    if (last != null && now.difference(last) < const Duration(seconds: 10)) {
+      return;
+    }
+    _resyncAt[linkKey] = now;
+    Timer(const Duration(seconds: 4), () {
+      final l = links[linkKey];
+      if (l == null || l.kind == 'invite') return;
+      try {
+        l.send(_synFrame());
+      } catch (_) {}
+    });
   }
 
   bool _allow(String link) {
@@ -678,13 +729,14 @@ class MeshNode {
   /// 2 s), sinon beaucoup d'allers-retours à portée (Bluetooth qui se coupe,
   /// changement de routeur) mangeraient le crédit des vrais messages.
   bool _allowSender(String src, {bool ann = false}) {
-    // Un rattrapage apporte d'un coup des messages déjà vérifiés ailleurs : la
-    // limite par voisin (et l'âge maximum) suffit à freiner un tricheur.
-    if (src == myId || (_catchingUp && !ann)) return true;
+    if (src == myId) return true;
     final now = DateTime.now();
-    final key = ann ? 'a:$src' : src;
-    final burst = ann ? 10.0 : kSenderBurst;
-    final perMs = ann ? 1 / 2000 : 1 / 1000;
+    // Rattrapage : crédit à part, large (300 d'avance, +5 par seconde), mais
+    // borné, pour qu'un tricheur ne puisse pas s'en servir pour inonder.
+    final bf = _catchingUp && !ann;
+    final key = ann ? 'a:$src' : (bf ? 'b:$src' : src);
+    final burst = ann ? 10.0 : (bf ? 300.0 : kSenderBurst);
+    final perMs = ann ? 1 / 2000 : (bf ? 5 / 1000 : 1 / 1000);
     final (tokens, at) = _senderBuckets[key] ?? (burst, now);
     final t = (tokens + now.difference(at).inMilliseconds * perMs)
         .clamp(0, burst)
@@ -711,9 +763,30 @@ class MeshNode {
     return media?.onChunk(f, i, data) ?? true;
   }
 
-  bool _onNeed(Map<String, dynamic> p) {
+  /// Qui a redemandé des morceaux de quel fichier (et quand) : ces voisins-là
+  /// reçoivent les morceaux même s'ils sont sur le même routeur (ils n'ont
+  /// peut-être pas de chemin direct vers celui qui les envoie).
+  final Map<String, Map<String, DateTime>> _needers = {};
+  static final _fidRe = RegExp(r'"f":"([^"]{1,40})"');
+
+  bool _askedBy(String frame, String linkKey, DateTime now) {
+    final m = _fidRe.firstMatch(frame);
+    final at = m == null ? null : _needers[m[1]]?[linkKey];
+    return at != null && now.difference(at) < const Duration(seconds: 60);
+  }
+
+  bool _onNeed(Map<String, dynamic> p, String fromLink) {
     final f = p['f'], miss = p['miss'];
     if (f is! String || miss is! List || miss.length > 1000) return false;
+    final now = DateTime.now();
+    if (_needers.length > 200) {
+      _needers.removeWhere(
+        (_, m) => m.values.every(
+          (t) => now.difference(t) > const Duration(seconds: 60),
+        ),
+      );
+    }
+    (_needers[f] ??= {})[fromLink] = now;
     final ints = miss.whereType<int>().toList();
     media?.onNeed(f, ints);
     return true;
@@ -1264,4 +1337,13 @@ class MeshNode {
   void _notify() {
     if (!_changes.isClosed) _changes.add(null);
   }
+}
+
+/// Réseau d'une liaison Wi-Fi locale ('lan:192.168.1.23' -> '192.168.1'),
+/// null pour une autre sorte de liaison.
+String? lanNet(String linkKey) {
+  if (!linkKey.startsWith('lan:')) return null;
+  final ip = linkKey.substring(4);
+  final i = ip.lastIndexOf('.');
+  return i > 0 ? ip.substring(0, i) : null;
 }

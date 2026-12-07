@@ -97,7 +97,7 @@ Future<HttpServer> serveGuests(
       }
       await res.close();
     } catch (_) {}
-  });
+  }, onError: (_) {});
   return http;
 }
 

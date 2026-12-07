@@ -481,7 +481,8 @@ class MediaStore {
         continue;
       }
       if (inc.assembling) continue;
-      final wait = Duration(seconds: 6 * (1 << min(inc.asks, 4)));
+      // 6 s, 12 s, puis toutes les 24 s (avant : jusqu'à 96 s d'attente).
+      final wait = Duration(seconds: 6 * (1 << min(inc.asks, 2)));
       if (now.difference(inc.lastChunk) < wait) continue;
       if (inc.asks >= 12)
         continue; // on a assez insisté ; on réessaiera au prochain message

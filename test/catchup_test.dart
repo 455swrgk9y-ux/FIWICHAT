@@ -58,41 +58,38 @@ void main() {
     expect(net.notices['C']!.length, lessThan(3));
   });
 
-  test(
-    'message privé apporté par un relais quand l\'expéditeur est parti, '
-    'accusé de réception rapporté plus tard',
-    () async {
-      for (final n in ['A', 'B', 'C']) {
-        net.add(n);
-      }
-      net.link('A', 'B');
-      net.link('B', 'C');
-      await net.settle();
-      net.cut('B', 'C');
-      net.nodes['A']!.send(net.id('C'), 'secret pour C');
-      await net.settle();
-      net.isolate('A'); // A part avant que C revienne
-      net.link('B', 'C', kind: 'proche');
-      await net.settle();
-      expect(net.texts('C', net.id('A')), ['secret pour C']);
-      expect(net.notices['C']!.single.body, 'secret pour C');
-      // Le relais B n'a rien vu, rien reçu, aucune notification.
-      expect(net.nodes['B']!.conversations.keys, [kGroupId]);
-      expect(net.notices['B'], isEmpty);
-      expect(
-        net.wire.where((w) => w.$4.contains('secret')),
-        isEmpty,
-        reason: 'le texte ne passe jamais en clair',
-      );
-      // A revient : il apprend que C a bien reçu (l'accusé était porté par B).
-      final mine = net.nodes['A']!.conversations[net.id('C')]!.single;
-      expect(mine.delivered, isFalse);
-      net.link('A', 'B', kind: 'proche');
-      await net.settle();
-      expect(mine.delivered, isTrue);
-      expect(net.texts('C', net.id('A')).length, 1);
-    },
-  );
+  test('message privé apporté par un relais quand l\'expéditeur est parti, '
+      'accusé de réception rapporté plus tard', () async {
+    for (final n in ['A', 'B', 'C']) {
+      net.add(n);
+    }
+    net.link('A', 'B');
+    net.link('B', 'C');
+    await net.settle();
+    net.cut('B', 'C');
+    net.nodes['A']!.send(net.id('C'), 'secret pour C');
+    await net.settle();
+    net.isolate('A'); // A part avant que C revienne
+    net.link('B', 'C', kind: 'proche');
+    await net.settle();
+    expect(net.texts('C', net.id('A')), ['secret pour C']);
+    expect(net.notices['C']!.single.body, 'secret pour C');
+    // Le relais B n'a rien vu, rien reçu, aucune notification.
+    expect(net.nodes['B']!.conversations.keys, [kGroupId]);
+    expect(net.notices['B'], isEmpty);
+    expect(
+      net.wire.where((w) => w.$4.contains('secret')),
+      isEmpty,
+      reason: 'le texte ne passe jamais en clair',
+    );
+    // A revient : il apprend que C a bien reçu (l'accusé était porté par B).
+    final mine = net.nodes['A']!.conversations[net.id('C')]!.single;
+    expect(mine.delivered, isFalse);
+    net.link('A', 'B', kind: 'proche');
+    await net.settle();
+    expect(mine.delivered, isTrue);
+    expect(net.texts('C', net.id('A')).length, 1);
+  });
 
   test('changement de routeur : nouvelle adresse, rien de perdu', () async {
     for (final n in ['A', 'B']) {
@@ -300,134 +297,150 @@ void main() {
     expect(await File(m.path!).readAsBytes(), bytes);
   });
 
-  test(
-    'simulation au hasard : 6 téléphones qui bougent pendant 25 tours, '
-    'puis tout le monde reçoit tout, une seule fois',
-    () async {
-      final rnd = Random(
-        int.tryParse(Platform.environment['FW_SEED'] ?? '') ?? 7,
-      );
-      final names = ['A', 'B', 'C', 'D', 'E', 'F'];
-      // FW_LOSS=0.1 : la même chose avec 10 % de paquets perdus.
-      final loss = double.tryParse(Platform.environment['FW_LOSS'] ?? '') ?? 0;
-      for (final n in names) {
-        net.add(n);
-      }
-      // Au départ tout le monde se connaît (pour avoir les clés de chacun).
-      for (var i = 0; i < names.length - 1; i++) {
-        net.link(names[i], names[i + 1]);
-      }
-      await net.settle();
-      net.loss = loss;
-      final sentGroup = <String>[];
-      final sentDm = <(String, String, String)>[];
-      final kinds = ['wifi', 'proche'];
-      final rounds =
-          int.tryParse(Platform.environment['FW_ROUNDS'] ?? '') ?? 25;
-      for (var round = 0; round < rounds; round++) {
-        // Quelques liaisons changent (gens qui bougent, routeur qui change).
-        for (var k = 0; k < 3; k++) {
-          final a = names[rnd.nextInt(6)], b = names[rnd.nextInt(6)];
-          if (a == b) continue;
-          final kind = kinds[rnd.nextInt(2)];
-          if (rnd.nextBool()) {
-            net.link(a, b, kind: kind);
-          } else {
-            net.cut(a, b, kind: kind);
-          }
-        }
-        final who = names[rnd.nextInt(6)];
-        if (rnd.nextInt(3) == 0) {
-          var to = names[rnd.nextInt(6)];
-          if (to == who) to = names[(names.indexOf(who) + 1) % 6];
-          final t = 'dm $round $who>$to';
-          net.nodes[who]!.send(net.id(to), t);
-          sentDm.add((who, to, t));
+  test('simulation au hasard : 6 téléphones qui bougent pendant 25 tours, '
+      'puis tout le monde reçoit tout, une seule fois', () async {
+    final rnd = Random(
+      int.tryParse(Platform.environment['FW_SEED'] ?? '') ?? 7,
+    );
+    final names = ['A', 'B', 'C', 'D', 'E', 'F'];
+    // FW_LOSS=0.1 : la même chose avec 10 % de paquets perdus.
+    final loss = double.tryParse(Platform.environment['FW_LOSS'] ?? '') ?? 0;
+    for (final n in names) {
+      net.add(n);
+    }
+    // Au départ tout le monde se connaît (pour avoir les clés de chacun).
+    for (var i = 0; i < names.length - 1; i++) {
+      net.link(names[i], names[i + 1]);
+    }
+    await net.settle();
+    net.loss = loss;
+    final sentGroup = <String>[];
+    final sentDm = <(String, String, String)>[];
+    final kinds = ['wifi', 'proche'];
+    final rounds = int.tryParse(Platform.environment['FW_ROUNDS'] ?? '') ?? 25;
+    for (var round = 0; round < rounds; round++) {
+      // Quelques liaisons changent (gens qui bougent, routeur qui change).
+      for (var k = 0; k < 3; k++) {
+        final a = names[rnd.nextInt(6)], b = names[rnd.nextInt(6)];
+        if (a == b) continue;
+        final kind = kinds[rnd.nextInt(2)];
+        if (rnd.nextBool()) {
+          net.link(a, b, kind: kind);
         } else {
-          final t = 'grp $round $who';
-          net.nodes[who]!.send(kGroupId, t);
-          sentGroup.add(t);
+          net.cut(a, b, kind: kind);
         }
-        await Future.delayed(const Duration(milliseconds: 60));
       }
-      // Fin : tout le monde se retrouve (une chaîne suffit).
-      for (var i = 0; i < names.length - 1; i++) {
-        net.link(names[i], names[i + 1], kind: 'wifi');
+      final who = names[rnd.nextInt(6)];
+      if (rnd.nextInt(3) == 0) {
+        var to = names[rnd.nextInt(6)];
+        if (to == who) to = names[(names.indexOf(who) + 1) % 6];
+        final t = 'dm $round $who>$to';
+        net.nodes[who]!.send(net.id(to), t);
+        sentDm.add((who, to, t));
+      } else {
+        final t = 'grp $round $who';
+        net.nodes[who]!.send(kGroupId, t);
+        sentGroup.add(t);
       }
-      await net.settle(max: const Duration(seconds: 90));
-      for (var k = 0; loss > 0 && k < 6; k++) {
-        for (final n in net.nodes.values) {
-          n.syncNow();
-        }
-        await net.settle();
+      await Future.delayed(const Duration(milliseconds: 60));
+    }
+    // Fin : tout le monde se retrouve (une chaîne suffit).
+    for (var i = 0; i < names.length - 1; i++) {
+      net.link(names[i], names[i + 1], kind: 'wifi');
+    }
+    await net.settle(max: const Duration(seconds: 90));
+    for (var k = 0; loss > 0 && k < 6; k++) {
+      for (final n in net.nodes.values) {
+        n.syncNow();
       }
+      await net.settle();
+    }
+    for (final n in names) {
+      final got = net.texts(n);
+      expect(got.toSet(), sentGroup.toSet(), reason: 'salon de $n');
+      expect(got.length, sentGroup.length, reason: 'doublon chez $n');
+    }
+    for (final (from, to, t) in sentDm) {
+      final convo = net.texts(to, net.id(from));
+      expect(convo.where((x) => x == t).length, 1, reason: t);
+      // Le message n'apparaît chez personne d'autre.
       for (final n in names) {
-        final got = net.texts(n);
-        expect(got.toSet(), sentGroup.toSet(), reason: 'salon de $n');
-        expect(got.length, sentGroup.length, reason: 'doublon chez $n');
-      }
-      for (final (from, to, t) in sentDm) {
-        final convo = net.texts(to, net.id(from));
-        expect(convo.where((x) => x == t).length, 1, reason: t);
-        // Le message n'apparaît chez personne d'autre.
-        for (final n in names) {
-          if (n == to || n == from) continue;
-          for (final c in net.nodes[n]!.conversations.values) {
-            expect(c.map((m) => m.text), isNot(contains(t)));
-          }
+        if (n == to || n == from) continue;
+        for (final c in net.nodes[n]!.conversations.values) {
+          expect(c.map((m) => m.text), isNot(contains(t)));
         }
-        final mine = net.nodes[from]!.conversations[net.id(to)]!.firstWhere(
-          (m) => m.text == t,
-        );
-        expect(mine.delivered, isTrue, reason: 'accusé pour $t');
       }
-    },
-    timeout: const Timeout(Duration(minutes: 3)),
-  );
+      final mine = net.nodes[from]!.conversations[net.id(to)]!.firstWhere(
+        (m) => m.text == t,
+      );
+      expect(mine.delivered, isTrue, reason: 'accusé pour $t');
+    }
+  }, timeout: const Timeout(Duration(minutes: 3)));
 
-  test(
-    'mauvais signal : 15 % des paquets perdus, tout finit par arriver '
-    'grâce aux petits rattrapages réguliers',
-    () async {
-      net = SimNet(loss: 0.15, seed: 3);
-      final names = ['A', 'B', 'C', 'D'];
-      for (final n in names) {
-        net.add(n);
+  test('mauvais signal : 15 % des paquets perdus, tout finit par arriver '
+      'grâce aux petits rattrapages réguliers', () async {
+    net = SimNet(loss: 0.15, seed: 3);
+    final names = ['A', 'B', 'C', 'D'];
+    for (final n in names) {
+      net.add(n);
+    }
+    net.link('A', 'B');
+    net.link('B', 'C', kind: 'proche');
+    net.link('C', 'D');
+    await net.settle();
+    // Tout le monde doit connaître les clés de chiffrement avant (annonces).
+    for (var i = 0; i < 6; i++) {
+      for (final n in net.nodes.values) {
+        n.rename(n.myName);
       }
-      net.link('A', 'B');
-      net.link('B', 'C', kind: 'proche');
-      net.link('C', 'D');
+      await Future.delayed(const Duration(milliseconds: 50));
+    }
+    final sent = <String>[];
+    for (var i = 0; i < 30; i++) {
+      final who = names[i % 4];
+      net.nodes[who]!.send(kGroupId, 'm$i');
+      sent.add('m$i');
+      await Future.delayed(const Duration(milliseconds: 30));
+    }
+    net.nodes['A']!.send(net.id('D'), 'privé A>D');
+    await net.settle();
+    // Quelques rattrapages réguliers (toutes les 2 min dans l'appli).
+    net.loss = 0.15;
+    for (var k = 0; k < 6; k++) {
+      for (final n in net.nodes.values) {
+        n.syncNow();
+      }
       await net.settle();
-      // Tout le monde doit connaître les clés de chiffrement avant (annonces).
-      for (var i = 0; i < 6; i++) {
-        for (final n in net.nodes.values) {
-          n.rename(n.myName);
-        }
-        await Future.delayed(const Duration(milliseconds: 50));
-      }
-      final sent = <String>[];
-      for (var i = 0; i < 30; i++) {
-        final who = names[i % 4];
-        net.nodes[who]!.send(kGroupId, 'm$i');
-        sent.add('m$i');
-        await Future.delayed(const Duration(milliseconds: 30));
-      }
-      net.nodes['A']!.send(net.id('D'), 'privé A>D');
-      await net.settle();
-      // Quelques rattrapages réguliers (toutes les 2 min dans l'appli).
-      net.loss = 0.15;
-      for (var k = 0; k < 6; k++) {
-        for (final n in net.nodes.values) {
-          n.syncNow();
-        }
-        await net.settle();
-      }
-      for (final n in names) {
-        expect(net.texts(n).toSet(), sent.toSet(), reason: 'salon de $n');
-        expect(net.texts(n).length, sent.length, reason: 'doublon chez $n');
-      }
-      expect(net.texts('D', net.id('A')), ['privé A>D']);
-    },
-    timeout: const Timeout(Duration(minutes: 3)),
-  );
+    }
+    for (final n in names) {
+      expect(net.texts(n).toSet(), sent.toSet(), reason: 'salon de $n');
+      expect(net.texts(n).length, sent.length, reason: 'doublon chez $n');
+    }
+    expect(net.texts('D', net.id('A')), ['privé A>D']);
+  }, timeout: const Timeout(Duration(minutes: 3)));
+
+  test('un tricheur ne peut pas inonder en se faisant passer pour un '
+      'rattrapage', () async {
+    net.add('B');
+    final b = net.nodes['B']!;
+    final bad = Identity.generate();
+    // 600 messages « rattrapés » d'un coup, depuis 20 voisins différents.
+    for (var i = 0; i < 600; i++) {
+      final p = <String, dynamic>{
+        't': 'grp',
+        'id': 'spam$i',
+        'h': 0,
+        'src': bad.id,
+        'name': 'Spam',
+        'text': 'pub $i',
+        'ts': DateTime.now().millisecondsSinceEpoch,
+      };
+      p['sig'] = bad.sign(MeshNode.grpFields(p));
+      p['bf'] = 1;
+      b.receive(jsonEncode(p), 'voisin${i % 20}');
+    }
+    final shown = b.conversations[kGroupId]!.length;
+    expect(shown, lessThan(340)); // 300 d'avance + 5 par seconde
+    expect(shown, greaterThan(250)); // un vrai rattrapage passe bien
+  });
 }

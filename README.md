@@ -81,6 +81,15 @@ localisation est éteint, l'accueil propose de l'allumer, et la recherche repart
 Les téléphones n'ont pas d'autre radio utilisable entre eux (le NFC ne porte qu'à quelques
 centimètres, le réseau mobile passe par l'opérateur).
 
+### Messages manqués : le rattrapage
+
+Quelqu'un sort de portée (il change de routeur, le Bluetooth coupe, le routeur redémarre,
+l'appli était fermée) : en retrouvant un autre téléphone FIWICHAT, il récupère tout seul ce
+qu'il a manqué pendant les 6 dernières heures (salon, messages privés, photos), dans le bon
+ordre et sans doublon. Les messages privés voyagent encore chiffrés : un téléphone qui en
+transporte un pour quelqu'un d'autre ne peut pas le lire et ne sait pas pour qui il est.
+Un téléphone qui passe d'un routeur à l'autre apporte ainsi les messages d'un groupe à l'autre.
+
 ## Installer sur Android
 
 L'APK (le fichier d'installation) est fabriqué automatiquement par GitHub :
@@ -127,3 +136,15 @@ Flutter (Dart). Dossier `lib/` :
   invités, verrou multicast, service de premier plan.
 
 Commandes : `flutter test`, `flutter analyze`, `flutter build apk --release`.
+
+Rattrapage (`mesh.dart`) : à chaque nouvelle liaison, un paquet `syn` (jamais relayé) dit
+quels messages on a déjà (préfixes d'identifiants, 6 h) ; le voisin renvoie le reste, au
+rythme de 8 paquets/s, marqué `bf: 1` (salon signé à l'identique, privés chiffrés gardés en
+mémoire seulement, 300 au plus). Aussi toutes les 2 min avec un voisin au hasard, et 4 s après
+un paquet refusé par l'anti-spam.
+
+Simulation de vrais téléphones sur de faux routeurs (Linux, root) :
+`dart compile exe tool/sim_phone.dart -o /tmp/sim_phone && python3 tool/sim_network.py /tmp/sim_phone`
+(routeur normal, isolement des clients, signaux « à tout le monde » bloqués, grand réseau /22,
+changement de routeur, coupure pendant une photo, fichier de 8 Mo, redémarrage, page invité
+dans un vrai navigateur, signal instable, 8 téléphones, routeur avec pertes, panne du routeur).

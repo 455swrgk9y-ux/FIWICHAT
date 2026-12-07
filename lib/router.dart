@@ -89,18 +89,17 @@ class WifiInfo {
       o.prefix == prefix;
 
   @override
-  int get hashCode =>
-      Object.hash(
-        known,
-        connected,
-        ssid,
-        internet,
-        stayOnWifi,
-        gateway,
-        rssi,
-        ip,
-        prefix,
-      );
+  int get hashCode => Object.hash(
+    known,
+    connected,
+    ssid,
+    internet,
+    stayOnWifi,
+    gateway,
+    rssi,
+    ip,
+    prefix,
+  );
 }
 
 /// Qualité du signal Wi-Fi en mots simples.

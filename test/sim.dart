@@ -9,8 +9,15 @@ import 'package:fiwichat/crypto.dart';
 import 'package:fiwichat/mesh.dart';
 
 class SimLink implements Link {
-  SimLink(this.net, this.key, this.kind, this.from, this.to, this.backKey,
-      [this.tag = '']);
+  SimLink(
+    this.net,
+    this.key,
+    this.kind,
+    this.from,
+    this.to,
+    this.backKey, [
+    this.tag = '',
+  ]);
   final SimNet net;
   final String tag;
   @override

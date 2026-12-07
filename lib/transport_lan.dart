@@ -194,34 +194,87 @@ class LanTransport {
       kChatPort,
       shared: true,
     );
-    _server!.listen(_onSocket);
-    _udp = await RawDatagramSocket.bind(
-      InternetAddress.anyIPv4,
-      kDiscoveryPort,
-      reuseAddress: true,
-    );
-    _udp!.broadcastEnabled = true;
-    _udp!.listen((ev) {
-      if (ev != RawSocketEvent.read) return;
-      final dg = _udp!.receive();
-      if (dg == null) return;
-      try {
-        final m = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
-        if (m['app'] != kAppTag || m['node'] == _tag) return;
-        final isNew = !mesh.links.containsKey('lan:${dg.address.address}');
-        _touch(dg.address);
-        // Nouveau voisin : on lui répond tout de suite, directement, au cas où
-        // le routeur ne laisse pas passer nos signaux « à tout le monde ».
-        if (isNew && !myAddresses.contains(dg.address.address)) {
-          _sendBeacon([dg.address]);
-        }
-        final b = m['build'];
-        if (b is int) onPeerBuild?.call(dg.address, b);
-        _learnPeers(m['peers']);
-      } catch (_) {}
-    });
+    _server!.listen(_onSocket, onError: (_) {});
+    await _bindUdp();
     _startTimer();
     _beat();
+  }
+
+  bool _stopped = false;
+  bool _binding = false;
+
+  /// Nombre de fois où le petit canal de découverte a dû être rouvert.
+  int udpRebinds = 0;
+
+  /// Ouvre le canal de découverte (UDP). Attention : quand un envoi échoue
+  /// (Wi-Fi qui se coupe, réseau injoignable, routeur qui refuse…), le
+  /// système FERME ce canal. Sans réouverture, le téléphone ne trouvait plus
+  /// jamais personne par le Wi-Fi jusqu'au redémarrage de l'appli.
+  Future<void> _bindUdp() async {
+    if (_binding || _stopped) return;
+    _binding = true;
+    try {
+      final u = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        kDiscoveryPort,
+        reuseAddress: true,
+      );
+      if (_stopped) {
+        u.close();
+        return;
+      }
+      u.broadcastEnabled = true;
+      _udp = u;
+      u.listen(
+        (ev) {
+          if (ev == RawSocketEvent.closed) {
+            _udpLost(u);
+            return;
+          }
+          if (ev != RawSocketEvent.read) return;
+          final dg = u.receive();
+          if (dg == null) return;
+          _onBeacon(dg);
+        },
+        onError: (_) => _udpLost(u),
+        onDone: () => _udpLost(u),
+      );
+    } catch (_) {
+      // Pas de Wi-Fi du tout pour l'instant : on réessaiera au prochain signal.
+    } finally {
+      _binding = false;
+    }
+  }
+
+  /// Pour les tests : ferme le canal comme le ferait une erreur d'envoi.
+  void breakUdpForTest() => _udp?.close();
+
+  void _udpLost(RawDatagramSocket u) {
+    if (_udp != u) return;
+    _udp = null;
+    try {
+      u.close();
+    } catch (_) {}
+    if (_stopped) return;
+    udpRebinds++;
+    Timer(const Duration(milliseconds: 300), _bindUdp);
+  }
+
+  void _onBeacon(Datagram dg) {
+    try {
+      final m = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
+      if (m['app'] != kAppTag || m['node'] == _tag) return;
+      final isNew = !mesh.links.containsKey('lan:${dg.address.address}');
+      _touch(dg.address);
+      // Nouveau voisin : on lui répond tout de suite, directement, au cas où
+      // le routeur ne laisse pas passer nos signaux « à tout le monde ».
+      if (isNew && !myAddresses.contains(dg.address.address)) {
+        _sendBeacon([dg.address]);
+      }
+      final b = m['build'];
+      if (b is int) onPeerBuild?.call(dg.address, b);
+      _learnPeers(m['peers']);
+    } catch (_) {}
   }
 
   bool _background = false;
@@ -244,6 +297,7 @@ class LanTransport {
   Duration get beatEvery => Duration(seconds: _background ? 5 : 3);
 
   Future<void> stop() async {
+    _stopped = true;
     _timer?.cancel();
     for (final l in mesh.links.values.whereType<LanLink>()) {
       l.close();
@@ -311,8 +365,10 @@ class LanTransport {
   void _sendBeacon(Iterable<InternetAddress> to) {
     final data = _beacon;
     for (final t in to) {
+      final u = _udp;
+      if (u == null) return; // canal fermé par une erreur : rouvert bientôt
       try {
-        _udp?.send(data, t, kDiscoveryPort);
+        u.send(data, t, kDiscoveryPort);
       } catch (_) {}
     }
   }
@@ -324,7 +380,11 @@ class LanTransport {
   /// Android a donné la taille du réseau Wi-Fi de [ip].
   void notePrefix(String? ip, int? prefix) {
     if (ip == null || prefix == null || prefix < 8 || prefix > 30) return;
+    if (prefixes[ip] == prefix) return;
     prefixes[ip] = prefix;
+    // Réseau plus grand que prévu : on appelle tout de suite les adresses
+    // qu'on n'avait pas encore essayées.
+    if (_udp != null && prefix < 24) sweep();
   }
 
   /// Toutes les adresses voisines de mes réseaux Wi-Fi. Les grands réseaux
@@ -353,6 +413,7 @@ class LanTransport {
 
   void _beat() {
     if (_tick++ % 2 == 0) _refreshAddresses();
+    if (_udp == null) _bindUdp();
     // Aussi directement à chaque voisin déjà connu : ainsi on reste reliés même
     // si le routeur bloque les signaux « à tout le monde ».
     final known = mesh.links.values.whereType<LanLink>().map((l) => l.address);

@@ -948,7 +948,9 @@ class ConnectionsScreen extends StatelessWidget {
                     key: const Key('open-router'),
                     onPressed: () => openRouterScreen(context, services),
                     icon: const Icon(Icons.router_outlined),
-                    label: const Text('Utiliser un routeur Wi-Fi pour aller plus loin'),
+                    label: const Text(
+                      'Utiliser un routeur Wi-Fi pour aller plus loin',
+                    ),
                   ),
                 ),
                 _RadioRow(
