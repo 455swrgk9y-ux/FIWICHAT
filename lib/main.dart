@@ -228,6 +228,7 @@ class AppServices {
     radios.value = now;
     permsMissing.value = nearby.missing.isNotEmpty;
     wifi.value = await WifiInfo.read();
+    lan.notePrefix(wifi.value.ip, wifi.value.prefix);
     routerAlert.value =
         !routerAlertDismissed &&
         isolationSuspected(

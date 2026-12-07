@@ -28,6 +28,18 @@ const Duration kMaxAge = Duration(
   days: 2,
 ); // au-delà, un message est considéré comme rejoué
 
+/// Rattrapage : en retrouvant un voisin, on récupère ce qu'on a manqué
+/// pendant les dernières heures (salon et messages privés chiffrés).
+const Duration kCatchUpWindow = Duration(hours: 6);
+
+/// Messages privés chiffrés gardés en mémoire (jamais sur le disque) pour les
+/// apporter à quelqu'un qui revient à portée plus tard.
+const int kCarryMax = 300;
+
+/// Rythme du rattrapage : un paquet toutes les 125 ms par voisin (8 par
+/// seconde), bien en dessous de la limite anti-spam du voisin.
+const Duration kCatchUpTick = Duration(milliseconds: 125);
+
 /// Une liaison vers un voisin (Wi-Fi local, Nearby, ou invité dans le navigateur).
 abstract class Link {
   String get key;
@@ -61,6 +73,7 @@ class ChatMessage {
     this.failed = false,
     this.media,
     this.path,
+    this.sig,
   });
   final String fromId, fromName, text;
   final DateTime time;
@@ -75,6 +88,10 @@ class ChatMessage {
   /// Fichier sur ce téléphone, dès qu'il est complet.
   String? path;
 
+  /// Signature d'origine (salon) : permet de renvoyer le message tel quel à
+  /// ceux qui l'ont manqué, sans pouvoir le modifier.
+  String? sig;
+
   /// Avancement de l'envoi ou de la réception (0 à 1), null quand c'est fini.
   double? progress;
 
@@ -88,6 +105,7 @@ class ChatMessage {
     if (delivered) 'd': true,
     if (media != null) 'md': media!.toJson(),
     if (path != null) 'p': path,
+    if (sig != null) 'sg': sig,
   };
 
   factory ChatMessage.fromJson(Map<String, dynamic> j) => ChatMessage(
@@ -100,6 +118,7 @@ class ChatMessage {
     delivered: j['d'] == true,
     media: MediaMeta.fromJson(j['md']),
     path: j['p'] as String?,
+    sig: j['sg'] as String?,
   );
 }
 
@@ -147,6 +166,7 @@ class MeshNode {
   String get myId => me.id;
 
   bool _background = false;
+  int _ticks = 0;
 
   void start() {
     rotateKeyIfNeeded();
@@ -160,6 +180,10 @@ class MeshNode {
     _timer = Timer.periodic(Duration(seconds: _background ? 30 : 15), (_) {
       rotateKeyIfNeeded();
       _announce();
+      // Toutes les 2 min (4 min en arrière-plan) : petit rattrapage avec un
+      // voisin au hasard, pour retrouver un paquet perdu en route même si
+      // personne n'a bougé.
+      if (++_ticks % 8 == 0) syncNow(one: true);
       _notify();
     });
   }
@@ -184,6 +208,9 @@ class MeshNode {
   void stop() {
     _timer?.cancel();
     _timer = null;
+    _paceTimer?.cancel();
+    _paceTimer = null;
+    _outQ.clear();
     media?.stop();
   }
 
@@ -198,6 +225,7 @@ class MeshNode {
         return id;
       },
     );
+    store.chunkGap = () => fastChunks ? kFastChunkGap : kSlowChunkGap;
     store.onProgress = (fid, got, n) {
       for (final m in _messagesWith(fid)) {
         if (m.path == null) m.progress = got / n;
@@ -259,13 +287,262 @@ class MeshNode {
       }
       // Un nouveau chemin (Wi-Fi ou Bluetooth) : on renvoie ce qui n'était pas parti.
       Timer(const Duration(milliseconds: 300), _resendFailed);
+      // Et on rattrape ce qu'on a manqué pendant qu'on était hors de portée.
+      if (link.kind == 'invite') {
+        // La page invité ne sait pas demander : on lui apporte directement
+        // les derniers messages du salon et les messages privés en route.
+        _pace(link.key, _catchUpFor(since: _windowStart(), have: const {}));
+      } else {
+        link.send(_synFrame());
+      }
+      // Les photos à moitié reçues sont redemandées tout de suite.
+      media?.retryAll();
     }
     _notify();
   }
 
   void removeLink(String key) {
     links.remove(key);
+    _outQ.remove(key);
+    _linkPeer.remove(key);
     _notify();
+  }
+
+  // ---------- Rattrapage (messages manqués hors de portée) ----------
+
+  /// Vrai pendant le traitement d'un paquet apporté par un rattrapage.
+  bool _catchingUp = false;
+
+  /// Messages privés chiffrés récents (illisibles pour moi, sauf les miens) :
+  /// identifiant -> (paquet, heure). En mémoire seulement.
+  final LinkedHashMap<String, (String, DateTime)> _carry = LinkedHashMap();
+
+  /// Messages du salon effacés ici : on ne les fait pas revenir.
+  final LinkedHashSet<String> _deleted = LinkedHashSet();
+
+  /// Paquets de rattrapage en attente, par voisin.
+  final Map<String, Queue<String>> _outQ = {};
+  Timer? _paceTimer;
+
+  /// Nombre de paquets envoyés par rattrapage (pour les tests).
+  int caughtUpSent = 0;
+
+  /// Nombre de messages récupérés grâce au rattrapage (pour les tests).
+  int caughtUpReceived = 0;
+
+  DateTime _windowStart() => DateTime.now().subtract(kCatchUpWindow);
+
+  static String _short(String id) => id.length > 10 ? id.substring(0, 10) : id;
+
+  void _carryFrame(String id, String frame) {
+    _carry.remove(id);
+    _carry[id] = (frame, DateTime.now());
+    while (_carry.length > kCarryMax) {
+      _carry.remove(_carry.keys.first);
+    }
+  }
+
+  /// Demande un rattrapage à un voisin au hasard ([one]) ou à tous.
+  void syncNow({bool one = false}) {
+    final ls = links.values.where((l) => l.kind != 'invite').toList();
+    if (ls.isEmpty) return;
+    if (one) {
+      ls.shuffle(_rng);
+      ls.removeRange(1, ls.length);
+    }
+    for (final l in ls) {
+      try {
+        l.send(_synFrame());
+      } catch (_) {}
+    }
+  }
+
+  /// « Voici ce que j'ai déjà » : le voisin m'envoie seulement le reste.
+  String _synFrame() {
+    final start = _windowStart();
+    final group = (conversations[kGroupId] ?? const <ChatMessage>[])
+        .where((m) => m.mid != null && !m.time.isBefore(start))
+        .toList();
+    var since = start;
+    const maxGroup = 400;
+    final kept = group.length > maxGroup
+        ? group.sublist(group.length - maxGroup)
+        : group;
+    if (group.length > maxGroup) since = kept.first.time;
+    final have = <String>{
+      for (final m in kept) _short(m.mid!),
+      for (final d in _deleted.toList().reversed.take(200)) _short(d),
+      for (final e in _carry.entries)
+        if (!e.value.$2.isBefore(start)) _short(e.key),
+    };
+    final p = {
+      't': 'syn',
+      'id': _newId(),
+      'h': 0,
+      'since': since.millisecondsSinceEpoch,
+      'have': have.toList(),
+    };
+    _markSeen(p['id'] as String);
+    return jsonEncode(p);
+  }
+
+  void _onSyn(Map<String, dynamic> p, String fromLink) {
+    if (!links.containsKey(fromLink)) return;
+    final rawSince = p['since'], rawHave = p['have'];
+    if (rawSince is! int || rawHave is! List || rawHave.length > 1200) return;
+    final start = _windowStart();
+    var since = DateTime.fromMillisecondsSinceEpoch(rawSince);
+    if (since.isBefore(start)) since = start;
+    final have = {for (final h in rawHave) if (h is String) h};
+    _pace(fromLink, _catchUpFor(since: since, have: have));
+  }
+
+  /// Les paquets que le voisin n'a pas (salon signé + privés chiffrés).
+  List<String> _catchUpFor({
+    required DateTime since,
+    required Set<String> have,
+  }) {
+    final out = <(DateTime, String)>[];
+    for (final m in conversations[kGroupId] ?? const <ChatMessage>[]) {
+      final mid = m.mid, sig = m.sig;
+      if (mid == null || sig == null || m.time.isBefore(since)) continue;
+      if (have.contains(_short(mid)) || _tooOld(m.time.millisecondsSinceEpoch)) {
+        continue;
+      }
+      out.add((
+        m.time,
+        jsonEncode({
+          't': 'grp',
+          'id': mid,
+          'h': 0,
+          'src': m.fromId,
+          'name': m.fromName,
+          'text': m.text,
+          'ts': m.time.millisecondsSinceEpoch,
+          if (m.media != null) 'm': m.media!.toJson(),
+          'sig': sig,
+          'bf': 1,
+        }),
+      ));
+    }
+    for (final e in _carry.entries) {
+      final at = e.value.$2;
+      if (at.isBefore(since) || have.contains(_short(e.key))) continue;
+      final Map<String, dynamic> p;
+      try {
+        p = jsonDecode(e.value.$1) as Map<String, dynamic>;
+      } catch (_) {
+        continue;
+      }
+      p['bf'] = 1;
+      out.add((at, jsonEncode(p)));
+    }
+    out.sort((a, b) => a.$1.compareTo(b.$1));
+    return [for (final o in out) o.$2];
+  }
+
+  /// Envoie doucement une file de paquets à un voisin.
+  void _pace(String linkKey, List<String> frames) {
+    if (frames.isEmpty) return;
+    final q = _outQ.putIfAbsent(linkKey, Queue.new);
+    q.addAll(frames);
+    while (q.length > 1000) {
+      q.removeFirst();
+    }
+    _paceTimer ??= Timer.periodic(kCatchUpTick, (_) => _paceTick());
+  }
+
+  void _paceTick() {
+    for (final key in _outQ.keys.toList()) {
+      final q = _outQ[key]!;
+      final link = links[key];
+      if (link == null || q.isEmpty) {
+        _outQ.remove(key);
+        continue;
+      }
+      try {
+        link.send(q.removeFirst());
+        caughtUpSent++;
+      } catch (_) {}
+      if (q.isEmpty) _outQ.remove(key);
+    }
+    if (_outQ.isEmpty) {
+      _paceTimer?.cancel();
+      _paceTimer = null;
+    }
+  }
+
+  /// Vrai quand chaque voisin direct est sur le Wi-Fi (ou joignable par le
+  /// Wi-Fi) : les photos peuvent partir deux fois plus vite.
+  bool get fastChunks {
+    if (links.isEmpty) return false;
+    final now = DateTime.now();
+    return links.values.every((l) => l.kind == 'wifi' || _skipBulk(l, now));
+  }
+
+  /// Rattrapage en cours vers au moins un voisin.
+  bool get catchUpPending => _outQ.isNotEmpty;
+
+  final Map<String, DateTime> _lastNotice = {};
+
+  /// Notification ; pendant un rattrapage, une seule toutes les 3 s par
+  /// conversation (pas une vibration par message récupéré).
+  void _notice(IncomingNotice n) {
+    if (_catchingUp) {
+      caughtUpReceived++;
+      final last = _lastNotice[n.convo];
+      final now = DateTime.now();
+      if (last != null && now.difference(last) < const Duration(seconds: 3)) {
+        return;
+      }
+      _lastNotice[n.convo] = now;
+    }
+    _notices.add(n);
+  }
+
+  // ---------- Meilleur chemin pour les photos ----------
+
+  /// Pour chaque liaison : la personne qui est directement au bout, et quand
+  /// elle s'est annoncée la dernière fois par là.
+  final Map<String, (String, DateTime)> _linkPeer = {};
+
+  void _notePeer(String linkKey, String src) {
+    if (src == myId || !links.containsKey(linkKey)) return;
+    _linkPeer[linkKey] = (src, DateTime.now());
+  }
+
+  void _notePeerChecked(String linkKey, Map<String, dynamic> p) {
+    final src = p['src'];
+    if (src is! String) return;
+    final known = _linkPeer[linkKey];
+    if (known != null &&
+        known.$1 == src &&
+        DateTime.now().difference(known.$2) < const Duration(seconds: 20)) {
+      _linkPeer[linkKey] = (src, DateTime.now());
+      return;
+    }
+    // Signature vérifiée : personne ne peut se faire passer pour un autre.
+    if (verifySig(src, annFields(p), p['sig'])) _notePeer(linkKey, src);
+  }
+
+  /// Personne directement au bout de cette liaison (null si inconnue).
+  String? peerOn(String linkKey) => _linkPeer[linkKey]?.$1;
+
+  /// Vrai si [peer] est joignable en direct par le Wi-Fi (routeur, box…).
+  bool _onWifi(String peer, DateTime now) => _linkPeer.entries.any(
+    (e) =>
+        e.value.$1 == peer &&
+        links[e.key]?.kind == 'wifi' &&
+        now.difference(e.value.$2) < const Duration(seconds: 70),
+  );
+
+  /// Un gros paquet (morceau de photo) n'a pas besoin de passer aussi par le
+  /// Bluetooth vers un voisin qu'on joint déjà par le Wi-Fi : le Bluetooth,
+  /// lent, reste libre pour les messages.
+  bool _skipBulk(Link l, DateTime now) {
+    if (l.kind != 'proche') return false;
+    final peer = _linkPeer[l.key]?.$1;
+    return peer != null && _onWifi(peer, now);
   }
 
   String get myTag => shortTag(myId);
@@ -288,8 +565,11 @@ class MeshNode {
       links.values.where((l) => l.kind == kind).length;
 
   void _flood(String frame, {String? except}) {
+    final bulk = frame.startsWith('{"t":"fc"');
+    final now = DateTime.now();
     for (final l in links.values.toList()) {
       if (l.key == except) continue;
+      if (bulk && _skipBulk(l, now)) continue;
       try {
         l.send(frame);
       } catch (_) {}
@@ -316,8 +596,22 @@ class MeshNode {
       return;
     }
     final id = p['id'];
-    if (id is! String || !_markSeen(id)) return;
+    if (id is! String || id.isEmpty || id.length > 40) return;
+    // Demande de rattrapage : elle ne concerne que le voisin direct, on ne
+    // la fait jamais suivre.
+    if (p['t'] == 'syn') {
+      if (_markSeen(id)) _onSyn(p, fromLink);
+      return;
+    }
+    if (!_markSeen(id)) {
+      // Annonce déjà vue par un autre chemin : elle dit quand même qui est
+      // au bout de CETTE liaison (utile pour choisir le chemin des photos).
+      if (p['t'] == 'ann' && p['h'] == 0) _notePeerChecked(fromLink, p);
+      return;
+    }
     final hops = (p['h'] as num?)?.toInt() ?? 0;
+    if (hops < 0) return;
+    _catchingUp = p['bf'] == 1;
 
     // Les paquets mal signés ou trop vieux ne sont ni affichés ni relayés.
     final ok = switch (p['t']) {
@@ -328,7 +622,10 @@ class MeshNode {
       'fneed' => _onNeed(p),
       _ => false,
     };
+    _catchingUp = false;
     if (!ok) return;
+    if (p['t'] == 'dm') _carryFrame(id, frame);
+    if (p['t'] == 'ann' && hops == 0) _notePeer(fromLink, p['src'] as String);
     if (hops + 1 < kMaxHops) {
       p['h'] = hops + 1;
       _flood(jsonEncode(p), except: fromLink);
@@ -377,20 +674,28 @@ class MeshNode {
   final Map<String, (double, DateTime)> _senderBuckets = {};
   static const double kSenderBurst = 20;
 
-  bool _allowSender(String src) {
-    if (src == myId) return true;
+  /// [ann] : les annonces ont leur propre crédit (10 d'avance, 1 toutes les
+  /// 2 s), sinon beaucoup d'allers-retours à portée (Bluetooth qui se coupe,
+  /// changement de routeur) mangeraient le crédit des vrais messages.
+  bool _allowSender(String src, {bool ann = false}) {
+    // Un rattrapage apporte d'un coup des messages déjà vérifiés ailleurs : la
+    // limite par voisin (et l'âge maximum) suffit à freiner un tricheur.
+    if (src == myId || (_catchingUp && !ann)) return true;
     final now = DateTime.now();
-    final (tokens, at) = _senderBuckets[src] ?? (kSenderBurst, now);
-    final t = (tokens + now.difference(at).inMilliseconds / 1000)
-        .clamp(0, kSenderBurst)
+    final key = ann ? 'a:$src' : src;
+    final burst = ann ? 10.0 : kSenderBurst;
+    final perMs = ann ? 1 / 2000 : 1 / 1000;
+    final (tokens, at) = _senderBuckets[key] ?? (burst, now);
+    final t = (tokens + now.difference(at).inMilliseconds * perMs)
+        .clamp(0, burst)
         .toDouble();
-    if (_senderBuckets.length > 2000) _senderBuckets.clear();
+    if (_senderBuckets.length > 4000) _senderBuckets.clear();
     if (t < 1) {
-      _senderBuckets[src] = (t, now);
+      _senderBuckets[key] = (t, now);
       dropped++;
       return false;
     }
-    _senderBuckets[src] = (t - 1, now);
+    _senderBuckets[key] = (t - 1, now);
     return true;
   }
 
@@ -445,9 +750,9 @@ class MeshNode {
     if (src is! String || name is! String || x is! String || ts is! int)
       return false;
     if (name.trim().isEmpty || name.length > 40) return false;
-    if (!verifySig(src, annFields(p), p['sig'])) return false;
+    if (!verifySig(src, annFields(p), p['sig'])) return _forged(p);
     if (src == myId) return true;
-    if (!_allowSender(src)) return false;
+    if (!_allowSender(src, ann: true)) return _later(p);
     final person = people.putIfAbsent(src, () => Person(src, name));
     // Une vieille annonce rejouée ne peut pas remettre un ancien pseudo.
     if (ts < person.lastAnnTs) return false;
@@ -463,6 +768,16 @@ class MeshNode {
     _notify();
     return true;
   }
+
+  /// Paquet mal signé : refusé, et son identifiant n'est PAS retenu, sinon
+  /// un tricheur pourrait bloquer le vrai message en envoyant un faux avec le
+  /// même identifiant avant lui.
+  bool _forged(Map<String, dynamic> p) {
+    _seen.remove(p['id']);
+    return false;
+  }
+
+  bool _later(Map<String, dynamic> p) => _forged(p);
 
   final Map<String, DateTime> _lastResend = {};
 
@@ -519,6 +834,7 @@ class MeshNode {
         text: m.text,
         ts: m.time.millisecondsSinceEpoch,
         mediaJson: m.media?.toJson(),
+        carry: false,
       );
       if (frame == null) continue;
       if (links.isEmpty) break;
@@ -544,15 +860,19 @@ class MeshNode {
     if (text.length > kMaxText || _tooOld(ts)) return false;
     final md = p['m'] == null ? null : MediaMeta.fromJson(p['m']);
     if (p['m'] != null && md == null) return false;
-    if (!verifySig(src, grpFields(p), p['sig'])) return false;
+    if (!verifySig(src, grpFields(p), p['sig'])) return _forged(p);
     if (src == myId) return true;
-    if (!_allowSender(src)) return false;
+    // Trop de messages d'un coup : refusé pour l'instant, mais pas oublié (il
+    // pourra revenir par le rattrapage).
+    if (!_allowSender(src)) return _later(p);
     // Déjà reçu (même après un redémarrage) : c'est un rejeu, on l'ignore.
     if ((conversations[kGroupId] ?? const []).any(
       (m) => m.mid == id && m.fromId == src,
     )) {
       return false;
     }
+    // Effacé ici par l'utilisateur : on le fait suivre, sans le réafficher.
+    if (_deleted.contains(id)) return true;
     people.putIfAbsent(src, () => Person(src, name)).lastSeen = DateTime.now();
     _addMessage(
       kGroupId,
@@ -563,12 +883,13 @@ class MeshNode {
         mid: id as String,
         media: md,
         time: DateTime.fromMillisecondsSinceEpoch(ts),
+        sig: p['sig'] as String?,
       ),
     );
     if (md != null) media?.expect(md);
     if (openConversation != kGroupId) {
       final body = text.isEmpty && md != null ? mediaLabel(md) : text;
-      _notices.add(
+      _notice(
         IncomingNotice(
           kGroupId,
           'Salon général',
@@ -627,7 +948,7 @@ class MeshNode {
     if (md != null) media?.expect(md);
     if (openConversation != opened.fromId) {
       final body = text.isEmpty && md != null ? mediaLabel(md) : text;
-      _notices.add(
+      _notice(
         IncomingNotice(
           opened.fromId,
           '${opened.fromName} #${shortTag(opened.fromId)}',
@@ -645,6 +966,7 @@ class MeshNode {
     String? text,
     int? ts,
     Map<String, dynamic>? mediaJson,
+    bool carry = true,
   }) {
     final enc = people[to]?.encId;
     if (enc == null) return null;
@@ -665,7 +987,9 @@ class MeshNode {
       ),
     };
     _markSeen(p['id'] as String);
-    return jsonEncode(p);
+    final frame = jsonEncode(p);
+    if (carry) _carryFrame(p['id'] as String, frame);
+    return frame;
   }
 
   // ---------- Envoi ----------
@@ -712,6 +1036,7 @@ class MeshNode {
         'ts': now.millisecondsSinceEpoch,
       };
       p['sig'] = me.sign(grpFields(p));
+      msg.sig = p['sig'] as String;
       _markSeen(mid);
       frame = jsonEncode(p);
     } else {
@@ -741,6 +1066,7 @@ class MeshNode {
     if (store == null || bytes.isEmpty || bytes.length > kMaxMediaBytes)
       return false;
     if (caption.length > kMaxText) return false;
+    if (kind != 'photo' && kind != 'video' && kind != 'audio') return false;
     final prepared = await prepareMedia(
       bytes,
       kind,
@@ -779,6 +1105,7 @@ class MeshNode {
         'm': meta.toJson(),
       };
       p['sig'] = me.sign(grpFields(p));
+      msg.sig = p['sig'] as String;
       _markSeen(mid);
       frame = jsonEncode(p);
     } else {
@@ -820,7 +1147,13 @@ class MeshNode {
   }
 
   void _addMessage(String convo, ChatMessage msg) {
-    conversations.putIfAbsent(convo, () => []).add(msg);
+    final list = conversations.putIfAbsent(convo, () => []);
+    // Un message rattrapé arrive en retard : on le range à sa place.
+    var at = list.length;
+    while (at > 0 && list[at - 1].time.isAfter(msg.time)) {
+      at--;
+    }
+    list.insert(at, msg);
     if (!msg.mine && openConversation != convo) {
       unread[convo] = (unread[convo] ?? 0) + 1;
     }
@@ -829,6 +1162,7 @@ class MeshNode {
 
   /// Sauvegarde (conversations + noms) pour retrouver l'historique après redémarrage.
   String exportState() => jsonEncode({
+    'del': _deleted.toList(),
     'people': {
       for (final p in people.values)
         p.id: {
@@ -870,6 +1204,8 @@ class MeshNode {
             .toList();
       });
       conversations.putIfAbsent(kGroupId, () => []);
+      final del = j['del'];
+      if (del is List) _deleted.addAll(del.whereType<String>());
     } catch (_) {}
     _notify();
   }
@@ -877,6 +1213,7 @@ class MeshNode {
   /// Efface un message de CE téléphone (les autres gardent leur copie).
   void deleteMessage(String convo, ChatMessage m) {
     conversations[convo]?.remove(m);
+    _tombstone(convo, m);
     _deleteFileIfUnused(m);
     _notify();
   }
@@ -888,10 +1225,20 @@ class MeshNode {
     final old = List.of(list);
     list.clear();
     for (final m in old) {
+      _tombstone(convo, m);
       _deleteFileIfUnused(m);
     }
     unread.remove(convo);
     _notify();
+  }
+
+  void _tombstone(String convo, ChatMessage m) {
+    final mid = m.mid;
+    if (convo != kGroupId || mid == null) return;
+    _deleted.add(mid);
+    while (_deleted.length > 1000) {
+      _deleted.remove(_deleted.first);
+    }
   }
 
   void _deleteFileIfUnused(ChatMessage m) {
