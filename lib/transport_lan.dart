@@ -18,7 +18,8 @@ const String kAppTag = 'fiwichat-v2';
 const Duration kLanTimeout = Duration(seconds: 20);
 
 class LanLink implements Link {
-  LanLink(this.address, {this.manual = false});
+  LanLink(this.address, {this.manual = false, this.port = kChatPort});
+  final int port;
   final InternetAddress address;
   final bool manual;
   DateTime lastSeen = DateTime.now();
@@ -66,7 +67,7 @@ class LanLink implements Link {
       try {
         s = await Socket.connect(
           address,
-          kChatPort,
+          port,
           timeout: const Duration(seconds: 4),
         );
       } catch (_) {
@@ -149,7 +150,14 @@ class LanLink implements Link {
 }
 
 class LanTransport {
-  LanTransport(this.mesh);
+  LanTransport(
+    this.mesh, {
+    this.discoveryPort = kDiscoveryPort,
+    this.chatPort = kChatPort,
+  });
+
+  /// Ports utilisés (autres valeurs seulement pour les tests).
+  final int discoveryPort, chatPort;
   final MeshNode mesh;
 
   RawDatagramSocket? _udp;
@@ -191,7 +199,7 @@ class LanTransport {
     await _refreshAddresses();
     _server = await ServerSocket.bind(
       InternetAddress.anyIPv4,
-      kChatPort,
+      chatPort,
       shared: true,
     );
     _server!.listen(_onSocket, onError: (_) {});
@@ -216,7 +224,7 @@ class LanTransport {
     try {
       final u = await RawDatagramSocket.bind(
         InternetAddress.anyIPv4,
-        kDiscoveryPort,
+        discoveryPort,
         reuseAddress: true,
       );
       if (_stopped) {
@@ -313,7 +321,7 @@ class LanTransport {
     if (existing is LanLink) {
       existing.lastSeen = DateTime.now();
     } else {
-      mesh.addLink(LanLink(addr, manual: manual));
+      mesh.addLink(LanLink(addr, manual: manual, port: chatPort));
     }
   }
 
@@ -336,7 +344,7 @@ class LanTransport {
     jsonEncode({
       'app': kAppTag,
       'node': _tag,
-      'port': kChatPort,
+      'port': chatPort,
       if (myBuild != null) 'build': myBuild,
       // Les voisins que je connais : ceux qui sont sur un autre réseau relié
       // à celui-ci pourront les appeler directement.
@@ -368,7 +376,7 @@ class LanTransport {
       final u = _udp;
       if (u == null) return; // canal fermé par une erreur : rouvert bientôt
       try {
-        u.send(data, t, kDiscoveryPort);
+        u.send(data, t, discoveryPort);
       } catch (_) {}
     }
   }

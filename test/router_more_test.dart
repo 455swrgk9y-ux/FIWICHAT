@@ -61,7 +61,8 @@ void main() {
     'canal de découverte fermé par une erreur : rouvert tout seul',
     () async {
       final a = MeshNode(me: Identity.generate(), myName: 'A');
-      final lan = LanTransport(a);
+      // Ports à part : les autres tests utilisent les ports normaux en même temps.
+      final lan = LanTransport(a, discoveryPort: 45474, chatPort: 45475);
       await lan.start();
       addTearDown(lan.stop);
       lan.breakUdpForTest();
@@ -79,7 +80,7 @@ void main() {
           }),
         ),
         InternetAddress.loopbackIPv4,
-        kDiscoveryPort,
+        45474,
       );
       await Future.delayed(const Duration(milliseconds: 300));
       expect(a.links.keys, contains('lan:127.0.0.1'));

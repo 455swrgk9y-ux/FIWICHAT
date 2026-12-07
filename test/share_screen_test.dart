@@ -6,7 +6,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets('le gros bouton « Partager FIWICHAT » envoie l\'appli', (tester) async {
+  testWidgets('le gros bouton « Partager FIWICHAT » envoie l\'appli', (
+    tester,
+  ) async {
     final calls = <MethodCall>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       const MethodChannel('fiwichat/wifi'),
@@ -15,7 +17,9 @@ void main() {
         return call.method == 'shareApk' ? 'direct' : null;
       },
     );
-    final services = AppServices(MeshNode(me: Identity.generate(), myName: 'Moi'));
+    final services = AppServices(
+      MeshNode(me: Identity.generate(), myName: 'Moi'),
+    );
     await tester.pumpWidget(FiwiApp(home: HomeScreen(services: services)));
     await tester.pump();
 
@@ -30,7 +34,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Envoyer à côté'), findsOneWidget);
     expect(find.text('Avec un QR code'), findsOneWidget);
-    await tester.scrollUntilVisible(find.text('Pour la personne qui reçoit'), 200);
+    await tester.scrollUntilVisible(
+      find.text('Pour la personne qui reçoit'),
+      200,
+    );
     expect(find.textContaining('Installer quand même'), findsOneWidget);
     await tester.scrollUntilVisible(find.byKey(const Key('share-quick')), -200);
 

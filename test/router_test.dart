@@ -190,11 +190,12 @@ void main() {
 
   test('une seule connexion gardée ouverte pour plusieurs messages', () async {
     final a = MeshNode(me: Identity.generate(), myName: 'A');
-    final lan = LanTransport(a);
+    // Ports à part : d'autres tests utilisent les ports normaux en même temps.
+    final lan = LanTransport(a, discoveryPort: 45484, chatPort: 45485);
     await lan.start();
     addTearDown(lan.stop);
     final b = Identity.generate();
-    final link = LanLink(InternetAddress.loopbackIPv4);
+    final link = LanLink(InternetAddress.loopbackIPv4, port: 45485);
     addTearDown(link.close);
     link.send(signedAnn(b, 'Bob', id: 'p1'));
     link.send(signedGrp(b, 'Bob', 'un', id: 'p2'));
@@ -221,7 +222,7 @@ void main() {
     'les voisins présentent leurs voisins (plusieurs routeurs reliés)',
     () async {
       final a = MeshNode(me: Identity.generate(), myName: 'A');
-      final lan = LanTransport(a);
+      final lan = LanTransport(a, discoveryPort: 45494, chatPort: 45495);
       await lan.start();
       addTearDown(lan.stop);
       final udp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
@@ -236,7 +237,7 @@ void main() {
           }),
         ),
         InternetAddress.loopbackIPv4,
-        kDiscoveryPort,
+        45494,
       );
       await Future.delayed(const Duration(milliseconds: 300));
       expect(lan.hints.keys, containsAll(['192.168.7.33', '10.1.2.3']));

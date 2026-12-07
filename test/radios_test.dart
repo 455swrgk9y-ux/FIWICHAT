@@ -19,7 +19,9 @@ void main() {
     expect(const RadioStatus().off, isEmpty); // inconnu = pas d'alerte
   });
 
-  testWidgets('Bluetooth éteint : un bandeau propose de l\'allumer', (tester) async {
+  testWidgets('Bluetooth éteint : un bandeau propose de l\'allumer', (
+    tester,
+  ) async {
     final opened = <String>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       const MethodChannel('fiwichat/wifi'),
@@ -30,7 +32,9 @@ void main() {
         return null;
       },
     );
-    final services = AppServices(MeshNode(me: Identity.generate(), myName: 'Moi'));
+    final services = AppServices(
+      MeshNode(me: Identity.generate(), myName: 'Moi'),
+    );
     services.radios.value = RadioStatus.fromMap({'bluetoothOn': false});
     await tester.pumpWidget(FiwiApp(home: HomeScreen(services: services)));
     await tester.pump();

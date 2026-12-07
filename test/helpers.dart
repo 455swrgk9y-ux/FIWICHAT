@@ -4,7 +4,13 @@ import 'package:fiwichat/crypto.dart';
 import 'package:fiwichat/mesh.dart';
 
 /// Fabrique des paquets signés comme le ferait un vrai téléphone.
-String signedAnn(Identity who, String name, {String id = 'a1', bool guest = false, int? ts}) {
+String signedAnn(
+  Identity who,
+  String name, {
+  String id = 'a1',
+  bool guest = false,
+  int? ts,
+}) {
   final p = <String, dynamic>{
     't': 'ann',
     'id': id,
@@ -19,7 +25,13 @@ String signedAnn(Identity who, String name, {String id = 'a1', bool guest = fals
   return jsonEncode(p);
 }
 
-String signedGrp(Identity who, String name, String text, {String id = 'g1', int? ts}) {
+String signedGrp(
+  Identity who,
+  String name,
+  String text, {
+  String id = 'g1',
+  int? ts,
+}) {
   final p = <String, dynamic>{
     't': 'grp',
     'id': id,

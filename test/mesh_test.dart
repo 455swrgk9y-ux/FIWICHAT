@@ -34,7 +34,10 @@ void main() {
 
   setUp(() async {
     wire = [];
-    nodes = {for (final n in names) n: MeshNode(me: Identity.generate(), myName: 'Nom$n')};
+    nodes = {
+      for (final n in names)
+        n: MeshNode(me: Identity.generate(), myName: 'Nom$n'),
+    };
     notices = {for (final n in names) n: []};
     nodes.forEach((n, node) => node.notices.listen(notices[n]!.add));
     // Chaîne A - B - C - D - E - F - G : A et G ne se touchent pas.
@@ -56,39 +59,60 @@ void main() {
   });
 
   test('tout le monde se découvre à travers les relais', () {
-    expect(nodes['A']!.people.values.map((p) => p.name).toSet(),
-        {'NomB', 'NomC', 'NomD', 'NomE', 'NomF', 'NomG'});
+    expect(nodes['A']!.people.values.map((p) => p.name).toSet(), {
+      'NomB',
+      'NomC',
+      'NomD',
+      'NomE',
+      'NomF',
+      'NomG',
+    });
     expect(nodes['G']!.people.containsKey(nodes['A']!.myId), isTrue);
   });
 
-  test('un message privé de A arrive seulement chez G, invisible pour les relais', () async {
-    final a = nodes['A']!, g = nodes['G']!;
-    wire.clear();
-    a.send(g.myId, 'Message secret pour G');
-    await settle();
+  test(
+    'un message privé de A arrive seulement chez G, invisible pour les relais',
+    () async {
+      final a = nodes['A']!, g = nodes['G']!;
+      wire.clear();
+      a.send(g.myId, 'Message secret pour G');
+      await settle();
 
-    expect(g.conversations[a.myId]!.single.text, 'Message secret pour G');
-    expect(notices['G']!.single.body, 'Message secret pour G');
-    for (final r in ['B', 'C', 'D', 'E', 'F']) {
-      final n = nodes[r]!;
-      expect(n.conversations.keys.where((k) => k != kGroupId), isEmpty, reason: r);
-      expect(notices[r], isEmpty, reason: '$r ne doit recevoir aucune notification');
-    }
-    // Rien de lisible sur le réseau : ni le texte, ni les identités.
-    final all = wire.join('\n');
-    expect(all.contains('Message secret'), isFalse);
-    expect(all.contains(a.myId), isFalse);
-    expect(all.contains(g.myId), isFalse);
-    expect(all.contains('NomA'), isFalse);
-    // Accusé de réception revenu chez A.
-    expect(a.conversations[g.myId]!.single.delivered, isTrue);
-  });
+      expect(g.conversations[a.myId]!.single.text, 'Message secret pour G');
+      expect(notices['G']!.single.body, 'Message secret pour G');
+      for (final r in ['B', 'C', 'D', 'E', 'F']) {
+        final n = nodes[r]!;
+        expect(
+          n.conversations.keys.where((k) => k != kGroupId),
+          isEmpty,
+          reason: r,
+        );
+        expect(
+          notices[r],
+          isEmpty,
+          reason: '$r ne doit recevoir aucune notification',
+        );
+      }
+      // Rien de lisible sur le réseau : ni le texte, ni les identités.
+      final all = wire.join('\n');
+      expect(all.contains('Message secret'), isFalse);
+      expect(all.contains(a.myId), isFalse);
+      expect(all.contains(g.myId), isFalse);
+      expect(all.contains('NomA'), isFalse);
+      // Accusé de réception revenu chez A.
+      expect(a.conversations[g.myId]!.single.delivered, isTrue);
+    },
+  );
 
   test('le salon général arrive chez tout le monde', () async {
     nodes['D']!.send(kGroupId, 'Bonjour à tous');
     await settle();
     for (final n in names.where((n) => n != 'D')) {
-      expect(nodes[n]!.conversations[kGroupId]!.single.text, 'Bonjour à tous', reason: n);
+      expect(
+        nodes[n]!.conversations[kGroupId]!.single.text,
+        'Bonjour à tous',
+        reason: n,
+      );
     }
   });
 
@@ -102,14 +126,26 @@ void main() {
     a.send(kGroupId, 'boucle ?');
     await settle();
     // Chaque téléphone envoie le paquet au plus une fois à chacun de ses 2 voisins.
-    expect(wire.where((f) => f.contains('boucle')).length, lessThanOrEqualTo(14));
-    expect(g.conversations[kGroupId]!.where((m) => m.text == 'boucle ?').length, 1);
+    expect(
+      wire.where((f) => f.contains('boucle')).length,
+      lessThanOrEqualTo(14),
+    );
+    expect(
+      g.conversations[kGroupId]!.where((m) => m.text == 'boucle ?').length,
+      1,
+    );
   });
 
   test('un paquet modifié par un relais est rejeté', () {
     final a = nodes['A']!, g = nodes['G']!;
     final sealed = sealPrivate(
-        me: a.me, myName: 'NomA', recipientId: g.myId, recipientEncId: g.me.encId, text: 'x', mid: '1');
+      me: a.me,
+      myName: 'NomA',
+      recipientId: g.myId,
+      recipientEncId: g.me.encId,
+      text: 'x',
+      mid: '1',
+    );
     final c = base64Decode(sealed['c']!);
     c[c.length - 1] ^= 1;
     expect(openPrivate(g.me, sealed['e']!, base64Encode(c)), isNull);
@@ -138,15 +174,21 @@ void main() {
     final a = nodes['A']!, b = nodes['B']!;
     final pirate = Identity.generate();
     // Message du salon qui prétend venir de B mais signé par le pirate.
-    final forged = jsonDecode(signedGrp(pirate, 'NomB', 'je suis B', id: 'f1')) as Map<String, dynamic>;
+    final forged = jsonDecode(
+      signedGrp(pirate, 'NomB', 'je suis B', id: 'f1'),
+    ) as Map<String, dynamic>;
     forged['src'] = b.myId;
     a.receive(jsonEncode(forged), 'x');
     // Annonce qui veut renommer B.
-    final ann = jsonDecode(signedAnn(pirate, 'Méchant', id: 'f2')) as Map<String, dynamic>;
+    final ann = jsonDecode(
+      signedAnn(pirate, 'Méchant', id: 'f2'),
+    ) as Map<String, dynamic>;
     ann['src'] = b.myId;
     a.receive(jsonEncode(ann), 'x');
     // Texte modifié en route.
-    final real = jsonDecode(signedGrp(b.me, 'NomB', 'vrai texte', id: 'f3')) as Map<String, dynamic>;
+    final real = jsonDecode(
+      signedGrp(b.me, 'NomB', 'vrai texte', id: 'f3'),
+    ) as Map<String, dynamic>;
     real['text'] = 'texte modifié';
     a.receive(jsonEncode(real), 'x');
     await settle();
@@ -160,11 +202,19 @@ void main() {
     final frame = signedGrp(c, 'NomC', 'une fois', id: 'r1');
     a.receive(frame, 'x');
     // Après un redémarrage, la mémoire des paquets vus est vide : on rejoue.
-    final restarted = MeshNode(me: a.me, myName: 'NomA')..importState(a.exportState());
+    final restarted = MeshNode(me: a.me, myName: 'NomA')
+      ..importState(a.exportState());
     restarted.receive(frame, 'x');
-    expect(restarted.conversations[kGroupId]!.where((m) => m.text == 'une fois').length, 1);
+    expect(
+      restarted.conversations[kGroupId]!
+          .where((m) => m.text == 'une fois')
+          .length,
+      1,
+    );
     // Trop vieux (3 jours).
-    final old = DateTime.now().subtract(const Duration(days: 3)).millisecondsSinceEpoch;
+    final old = DateTime.now()
+        .subtract(const Duration(days: 3))
+        .millisecondsSinceEpoch;
     a.receive(signedGrp(c, 'NomC', 'ancien', id: 'r2', ts: old), 'x');
     expect(a.conversations[kGroupId]!.any((m) => m.text == 'ancien'), isFalse);
     // Une vieille annonce ne peut pas remettre un ancien pseudo.
@@ -188,7 +238,8 @@ void main() {
   test('l\'historique se sauvegarde et se recharge', () async {
     final a = nodes['A']!;
     a.send(kGroupId, 'à garder');
-    final copy = MeshNode(me: a.me, myName: 'NomA')..importState(a.exportState());
+    final copy = MeshNode(me: a.me, myName: 'NomA')
+      ..importState(a.exportState());
     expect(copy.conversations[kGroupId]!.last.text, 'à garder');
     expect(copy.people.length, a.people.length);
   });
