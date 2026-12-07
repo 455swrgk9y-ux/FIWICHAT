@@ -19,6 +19,7 @@ class WifiInfo {
     this.internet = false,
     this.stayOnWifi = false,
     this.gateway,
+    this.rssi,
   });
 
   /// false quand on n'a pas pu interroger le téléphone (tests, iPhone).
@@ -39,6 +40,12 @@ class WifiInfo {
   /// Adresse du routeur (pour ouvrir sa page de réglages).
   final String? gateway;
 
+  /// Force du signal Wi-Fi en dBm (de -30 = excellent à -90 = presque rien).
+  final int? rssi;
+
+  /// Qualité du signal, en mots simples (null si inconnue).
+  String? get signalLabel => signalQuality(rssi);
+
   factory WifiInfo.fromMap(Map<String, dynamic> m) => WifiInfo(
     known: true,
     connected: m['connected'] == true,
@@ -48,6 +55,7 @@ class WifiInfo {
     internet: m['internet'] == true,
     stayOnWifi: m['stayOnWifi'] == true,
     gateway: m['gateway'] is String ? m['gateway'] as String : null,
+    rssi: m['rssi'] is int ? m['rssi'] as int : null,
   );
 
   static Future<WifiInfo> read() async {
@@ -67,11 +75,35 @@ class WifiInfo {
       o.ssid == ssid &&
       o.internet == internet &&
       o.stayOnWifi == stayOnWifi &&
-      o.gateway == gateway;
+      o.gateway == gateway &&
+      o.rssi == rssi;
 
   @override
   int get hashCode =>
-      Object.hash(known, connected, ssid, internet, stayOnWifi, gateway);
+      Object.hash(known, connected, ssid, internet, stayOnWifi, gateway, rssi);
+}
+
+/// Qualité du signal Wi-Fi en mots simples.
+String? signalQuality(int? rssi) {
+  if (rssi == null) return null;
+  if (rssi >= -55) return 'Excellent';
+  if (rssi >= -67) return 'Bon';
+  if (rssi >= -75) return 'Moyen';
+  return 'Faible';
+}
+
+/// Enregistre le Wi-Fi du routeur dans le téléphone pour qu'il s'y connecte
+/// tout seul dès qu'il est à portée. Réponse : "dialog", "suggested" ou "error".
+Future<String> rememberWifi(String ssid, String password) async {
+  try {
+    return await _channel.invokeMethod<String>('rememberWifi', {
+          'ssid': ssid,
+          'password': password,
+        }) ??
+        'error';
+  } catch (_) {
+    return 'error';
+  }
 }
 
 /// Texte d'un QR code « Wi-Fi » : l'appareil photo d'Android et d'iPhone

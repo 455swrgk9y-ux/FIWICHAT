@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:fiwichat/crypto.dart';
 import 'package:fiwichat/main.dart';
 import 'package:fiwichat/mesh.dart';
@@ -9,6 +12,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'helpers.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -173,4 +178,72 @@ void main() {
     await tester.tap(find.byKey(const Key('settings-router')));
     expect(opened, isTrue);
   });
+
+  test('qualité du signal en mots simples', () {
+    expect(signalQuality(-45), 'Excellent');
+    expect(signalQuality(-60), 'Bon');
+    expect(signalQuality(-72), 'Moyen');
+    expect(signalQuality(-85), 'Faible');
+    expect(signalQuality(null), isNull);
+    expect(WifiInfo.fromMap({'rssi': -60}).signalLabel, 'Bon');
+  });
+
+  test('une seule connexion gardée ouverte pour plusieurs messages', () async {
+    final a = MeshNode(me: Identity.generate(), myName: 'A');
+    final lan = LanTransport(a);
+    await lan.start();
+    addTearDown(lan.stop);
+    final b = Identity.generate();
+    final link = LanLink(InternetAddress.loopbackIPv4);
+    addTearDown(link.close);
+    link.send(signedAnn(b, 'Bob', id: 'p1'));
+    link.send(signedGrp(b, 'Bob', 'un', id: 'p2'));
+    await Future.delayed(const Duration(milliseconds: 300));
+    link.send(signedGrp(b, 'Bob', 'deux', id: 'p3'));
+    link.send(signedGrp(b, 'Bob', 'trois', id: 'p4'));
+    await Future.delayed(const Duration(milliseconds: 300));
+    expect(a.conversations[kGroupId]!.map((m) => m.text), [
+      'un',
+      'deux',
+      'trois',
+    ]);
+    expect(link.connects, 1);
+    expect(link.connected, isTrue);
+    // Connexion coupée : elle se rouvre toute seule au message suivant.
+    link.close();
+    link.send(signedGrp(b, 'Bob', 'quatre', id: 'p5'));
+    await Future.delayed(const Duration(milliseconds: 300));
+    expect(a.conversations[kGroupId]!.last.text, 'quatre');
+    expect(link.connects, 2);
+  });
+
+  test(
+    'les voisins présentent leurs voisins (plusieurs routeurs reliés)',
+    () async {
+      final a = MeshNode(me: Identity.generate(), myName: 'A');
+      final lan = LanTransport(a);
+      await lan.start();
+      addTearDown(lan.stop);
+      final udp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      addTearDown(udp.close);
+      udp.send(
+        utf8.encode(
+          jsonEncode({
+            'app': kAppTag,
+            'node': 'voisin-1',
+            'port': kChatPort,
+            'peers': ['192.168.7.33', '10.1.2.3', '8.8.8.8', 42],
+          }),
+        ),
+        InternetAddress.loopbackIPv4,
+        kDiscoveryPort,
+      );
+      await Future.delayed(const Duration(milliseconds: 300));
+      expect(lan.hints.keys, containsAll(['192.168.7.33', '10.1.2.3']));
+      expect(
+        lan.hints.keys,
+        isNot(contains('8.8.8.8')),
+      ); // adresse publique ignorée
+    },
+  );
 }
