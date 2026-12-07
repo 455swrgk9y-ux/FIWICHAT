@@ -129,7 +129,9 @@
   convos[GROUP] = [];
   function markSeen(id) { if (seen.has(id)) return false; seen.add(id); if (seen.size > 5000) seen.delete(seen.values().next().value); return true; }
   function addMsg(convo, m) {
-    (convos[convo] = convos[convo] || []).push(m);
+    var list = convos[convo] = convos[convo] || [], at = list.length;
+    while (at > 0 && list[at - 1].ts > m.ts) at--; // message rattrapé : rangé à sa place
+    list.splice(at, 0, m);
     if (!m.mine && openConvo !== convo) { unread[convo] = (unread[convo] || 0) + 1; if (navigator.vibrate) navigator.vibrate(80); }
     render();
   }
@@ -248,7 +250,7 @@
   function announce() { var p = { t: 'ann', id: rid(), h: 0, src: myId, x: myEnc, name: myName, guest: true, ts: Date.now() }; p.sig = sign(annFields(p)); markSeen(p.id); sendFrame(p); }
   function connect() {
     ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
-    ws.onopen = function () { setStatus(false); announce(); };
+    ws.onopen = function () { setStatus(false); announce(); setTimeout(function () { resendAll(); }, 400); };
     ws.onclose = function () { setStatus(true); setTimeout(connect, 2000); };
     ws.onmessage = function (ev) { onFrame(ev.data); };
   }
@@ -261,14 +263,22 @@
       if (typeof p.name !== 'string' || typeof p.x !== 'string' || !verify(p.src, annFields(p), p.sig)) return;
       var pe = people[p.src] = people[p.src] || { id: p.src, annTs: 0 };
       if (p.ts < (pe.annTs || 0)) return; // vieille annonce rejouée
+      var back = !online(pe) || pe.x !== p.x;
       pe.annTs = p.ts; pe.name = p.name; pe.x = p.x; pe.guest = !!p.guest; pe.seen = Date.now(); render();
-    } else if (p.t === 'grp' && typeof p.src === 'string' && p.src !== myId) {
+      if (back) resendTo(p.src); // il revient : on renvoie ce qu'il n'a pas reçu
+    } else if (p.t === 'grp' && typeof p.src === 'string') {
       if (typeof p.text !== 'string' || p.text.length > MAX_TEXT || Date.now() - p.ts > MAX_AGE) return;
       if (p.m != null && !validMeta(p.m)) return;
-      if (!verify(p.src, grpFields(p), p.sig)) return; // faux expéditeur ou texte modifié
+      if (!verify(p.src, grpFields(p), p.sig)) { seen.delete(p.id); return; } // faux expéditeur ou texte modifié
+      if (convos[GROUP].some(function (x) { return x.mid === p.id; })) return; // déjà là
+      if (p.src === myId) {
+        // Mon propre message, rapporté par le téléphone hôte après un rechargement de la page.
+        if (p.bf === 1 && !p.m) addMsg(GROUP, { from: myId, name: p.name, text: p.text, ts: p.ts, mine: true, mid: p.id });
+        return;
+      }
       people[p.src] = people[p.src] || { id: p.src, name: p.name }; people[p.src].seen = Date.now();
       if (p.m) expect(p.m);
-      addMsg(GROUP, { from: p.src, name: p.name, text: p.text, ts: p.ts, media: p.m || null });
+      addMsg(GROUP, { from: p.src, name: p.name, text: p.text, ts: p.ts, media: p.m || null, mid: p.id });
     } else if (p.t === 'dm') {
       var m = unseal(p.e, p.c);
       if (!m) return; // pas pour moi : le téléphone hôte s'occupe du relais
@@ -287,6 +297,22 @@
     } else if (p.t === 'fneed') {
       onNeed(p);
     }
+  }
+  // Renvoie mes messages pas encore partis (connexion coupée) ou pas encore reçus.
+  function resendAll() {
+    (convos[GROUP] || []).forEach(function (m) {
+      if (!m.mine || !m.failed || m.media || Date.now() - m.ts > MAX_AGE) return;
+      var p = { t: 'grp', id: m.mid, h: 0, src: myId, name: m.name, text: m.text, ts: m.ts }; p.sig = sign(grpFields(p));
+      if (sendFrame(p)) m.failed = false;
+    });
+    Object.keys(convos).forEach(function (c) { if (c !== GROUP) resendTo(c); });
+    render();
+  }
+  function resendTo(to) {
+    (convos[to] || []).forEach(function (m) {
+      if (!m.mine || m.delivered || m.media || !m.mid || Date.now() - m.ts > MAX_AGE) return;
+      if (sendDm(to, { text: m.text, ts: m.ts, mid: m.mid })) m.failed = false;
+    });
   }
   function sendDm(to, body) { var s = seal(to, body); if (!s) return false; var p = { t: 'dm', id: rid(), h: 0, e: s.e, c: s.c }; markSeen(p.id); return sendFrame(p); }
   function sendText(convo, text) {

@@ -157,8 +157,16 @@ class MainActivity : FlutterActivity() {
         } catch (e: Exception) {
         }
         var gateway: String? = null
+        var ip: String? = null
+        var prefix: Int? = null
         try {
             val lp = if (wifi != null) connectivity()?.getLinkProperties(wifi) else null
+            // Mon adresse sur ce Wi-Fi et la taille du réseau (ex. 24 = 254 adresses).
+            val la = lp?.linkAddresses?.firstOrNull { it.address is Inet4Address }
+            if (la != null) {
+                ip = la.address.hostAddress
+                prefix = la.prefixLength
+            }
             gateway = lp?.routes
                 ?.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
                 ?.gateway?.hostAddress
@@ -177,6 +185,8 @@ class MainActivity : FlutterActivity() {
             "stayOnWifi" to boundToWifi,
             "gateway" to gateway,
             "rssi" to rssi,
+            "ip" to ip,
+            "prefix" to prefix,
         )
     }
 

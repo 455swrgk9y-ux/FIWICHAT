@@ -20,6 +20,8 @@ class WifiInfo {
     this.stayOnWifi = false,
     this.gateway,
     this.rssi,
+    this.ip,
+    this.prefix,
   });
 
   /// false quand on n'a pas pu interroger le téléphone (tests, iPhone).
@@ -43,6 +45,10 @@ class WifiInfo {
   /// Force du signal Wi-Fi en dBm (de -30 = excellent à -90 = presque rien).
   final int? rssi;
 
+  /// Mon adresse sur ce Wi-Fi, et la taille du réseau (24 = 254 adresses).
+  final String? ip;
+  final int? prefix;
+
   /// Qualité du signal, en mots simples (null si inconnue).
   String? get signalLabel => signalQuality(rssi);
 
@@ -56,6 +62,8 @@ class WifiInfo {
     stayOnWifi: m['stayOnWifi'] == true,
     gateway: m['gateway'] is String ? m['gateway'] as String : null,
     rssi: m['rssi'] is int ? m['rssi'] as int : null,
+    ip: m['ip'] is String ? m['ip'] as String : null,
+    prefix: m['prefix'] is int ? m['prefix'] as int : null,
   );
 
   static Future<WifiInfo> read() async {
@@ -76,11 +84,22 @@ class WifiInfo {
       o.internet == internet &&
       o.stayOnWifi == stayOnWifi &&
       o.gateway == gateway &&
-      o.rssi == rssi;
+      o.rssi == rssi &&
+      o.ip == ip &&
+      o.prefix == prefix;
 
   @override
-  int get hashCode =>
-      Object.hash(known, connected, ssid, internet, stayOnWifi, gateway, rssi);
+  int get hashCode => Object.hash(
+    known,
+    connected,
+    ssid,
+    internet,
+    stayOnWifi,
+    gateway,
+    rssi,
+    ip,
+    prefix,
+  );
 }
 
 /// Qualité du signal Wi-Fi en mots simples.

@@ -222,8 +222,15 @@ class _Incoming {
 }
 
 /// Reçoit les morceaux, reconstitue les fichiers, et renvoie les morceaux perdus.
+/// Pause entre deux morceaux quand le Bluetooth est utilisé (25 par seconde).
+const Duration kSlowChunkGap = Duration(milliseconds: 40);
+
+/// Pause entre deux morceaux quand tous les voisins sont sur le Wi-Fi
+/// (50 par seconde : sous la limite de 60 par seconde des anciennes versions).
+const Duration kFastChunkGap = Duration(milliseconds: 20);
+
 class MediaStore {
-  MediaStore(this.dir, {required this.sendFrame, this.newId});
+  MediaStore(this.dir, {required this.sendFrame, this.newId, this.chunkGap});
 
   /// Dossier où les photos et vidéos sont rangées.
   final Directory dir;
@@ -231,6 +238,10 @@ class MediaStore {
   /// Envoie un paquet à tous les voisins (fourni par le maillage).
   final void Function(String frame) sendFrame;
   final String Function()? newId;
+
+  /// Pause entre deux morceaux envoyés (fournie par le maillage) : plus
+  /// courte quand tous les voisins sont sur un routeur Wi-Fi rapide.
+  Duration Function()? chunkGap;
 
   /// Fichier reconstitué : identifiant -> chemin.
   void Function(String fid, String path)? onComplete;
@@ -402,7 +413,7 @@ class MediaStore {
   }
 
   /// Envoie tous les morceaux d'un fichier, doucement (25 par seconde),
-  /// pour ne pas saturer le Bluetooth.
+  /// pour ne pas saturer le Bluetooth ; 50 par seconde par un routeur Wi-Fi.
   Future<void> sendAll(
     PreparedMedia p, {
     void Function(double)? progress,
@@ -410,7 +421,7 @@ class MediaStore {
     for (var i = 0; i < p.chunks.length; i++) {
       sendChunk(p.meta.fid, i, p.chunks[i]);
       progress?.call((i + 1) / p.chunks.length);
-      await Future.delayed(const Duration(milliseconds: 40));
+      await Future.delayed(chunkGap?.call() ?? kSlowChunkGap);
     }
   }
 
@@ -470,7 +481,8 @@ class MediaStore {
         continue;
       }
       if (inc.assembling) continue;
-      final wait = Duration(seconds: 6 * (1 << min(inc.asks, 4)));
+      // 6 s, 12 s, puis toutes les 24 s (avant : jusqu'à 96 s d'attente).
+      final wait = Duration(seconds: 6 * (1 << min(inc.asks, 2)));
       if (now.difference(inc.lastChunk) < wait) continue;
       if (inc.asks >= 12)
         continue; // on a assez insisté ; on réessaiera au prochain message
