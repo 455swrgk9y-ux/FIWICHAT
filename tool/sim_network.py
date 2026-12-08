@@ -170,6 +170,12 @@ class Net:
     def __init__(self):
         self.phones = {}
         self.tmp = tempfile.mkdtemp(prefix='fwsim')
+        # Beaucoup de téléphones = beaucoup d'adresses à retenir : la table
+        # ARP de Linux (partagée par tous les faux téléphones) déborde vers
+        # 50 téléphones si on ne l'agrandit pas.
+        sh('sysctl -qw net.ipv4.neigh.default.gc_thresh1=4096 '
+           'net.ipv4.neigh.default.gc_thresh2=8192 '
+           'net.ipv4.neigh.default.gc_thresh3=16384', check=False)
         sh(f'ip netns add {R}')
         rns('ip link set lo up')
 
@@ -563,7 +569,9 @@ def s_grande_foule(net):
         time.sleep(0.2)  # les gens arrivent un par un
     t = wait_until(knows_all(ps), 120, 1)
     check('grande foule', f'{n} téléphones sur le même routeur se trouvent',
-          t is not None, f'en {t:.1f} s' if t else '')
+          t is not None, f'en {t:.1f} s' if t else
+          str({p.name: len(p.state()['people']) for p in ps
+               if len(p.state()['people']) < n - 1}))
     sent = []
     for k in range(3):
         for p in ps:
