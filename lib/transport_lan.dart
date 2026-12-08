@@ -8,6 +8,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'link_queue.dart';
 import 'mesh.dart';
 
 const int kDiscoveryPort = 45454;
@@ -34,8 +35,17 @@ class LanLink implements Link {
   Socket? _sock;
   bool _connecting = false;
   int _failures = 0;
-  final List<String> _pending = [];
   Timer? _idle;
+
+  /// Paquets en attente (messages avant morceaux de photos).
+  late final LinkQueue queue = LinkQueue(
+    _writeBatch,
+    onError: (_) {
+      final s = _sock;
+      if (s != null) _drop(s);
+    },
+  );
+  bool _closeAfterPump = false;
 
   /// Nombre de connexions ouvertes vers ce voisin depuis le début (tests).
   int connects = 0;
@@ -44,19 +54,33 @@ class LanLink implements Link {
 
   @override
   void send(String frame) {
-    final s = _sock;
-    if (s != null) {
-      try {
-        s.write('$frame\n');
-        _keepAlive();
-        return;
-      } catch (_) {
-        _drop(s);
-      }
+    queue.push(frame);
+    if (_sock != null) {
+      _pump();
+    } else {
+      _connect();
     }
-    _pending.add(frame);
-    if (_pending.length > 400) _pending.removeAt(0);
-    _connect();
+  }
+
+  Future<void> _writeBatch(List<String> frames) async {
+    final s = _sock;
+    if (s == null) throw StateError('fermé');
+    s.write('${frames.join('\n')}\n');
+    _keepAlive();
+    // Attendre que le téléphone ait vraiment envoyé : pendant ce temps, les
+    // nouveaux paquets s'accumulent dans la file, triés par priorité.
+    await s.flush();
+  }
+
+  void _pump() {
+    final s = _sock;
+    if (s == null || queue.busy) return;
+    queue.pump(canSend: () => _sock == s).whenComplete(() {
+      if (_closeAfterPump && _sock == s && !queue.busy) {
+        _closeAfterPump = false;
+        close();
+      }
+    });
   }
 
   Future<void> _connect() async {
@@ -77,11 +101,11 @@ class LanLink implements Link {
         if (++_failures <= 2 && !_closed) {
           final wait = Duration(milliseconds: 700 * _failures);
           Timer(wait, () {
-            if (_pending.isNotEmpty && _sock == null) _connect();
+            if (!queue.isEmpty && _sock == null) _connect();
           });
         } else {
           _failures = 0;
-          _pending.clear();
+          queue.clear();
         }
         return;
       }
@@ -104,12 +128,8 @@ class LanLink implements Link {
         cancelOnError: true,
       );
       s.done.catchError((_) {}).whenComplete(() => _drop(s));
-      final waiting = List.of(_pending);
-      _pending.clear();
-      for (final f in waiting) {
-        s.write('$f\n');
-      }
       _keepAlive();
+      _pump();
     } finally {
       _connecting = false;
     }
@@ -128,6 +148,12 @@ class LanLink implements Link {
     try {
       s.destroy();
     } catch (_) {}
+    // Des paquets attendaient encore : on rouvre une connexion.
+    if (!queue.isEmpty && !_closed) {
+      Timer(const Duration(milliseconds: 300), () {
+        if (_sock == null && !queue.isEmpty) _connect();
+      });
+    }
   }
 
   bool _closed = false;
@@ -135,7 +161,7 @@ class LanLink implements Link {
   /// Le voisin est parti : plus de nouvel essai de connexion.
   void dispose() {
     _closed = true;
-    _pending.clear();
+    queue.clear();
     close();
   }
 
@@ -143,6 +169,11 @@ class LanLink implements Link {
   void close() {
     final s = _sock;
     if (s == null) return;
+    // Un envoi en cours : on ferme juste après (pas deux « flush » à la fois).
+    if (queue.busy) {
+      _closeAfterPump = true;
+      return;
+    }
     _sock = null;
     _idle?.cancel();
     s.flush().catchError((_) {}).whenComplete(() => s.destroy());

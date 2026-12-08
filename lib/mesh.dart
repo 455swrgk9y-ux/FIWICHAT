@@ -21,7 +21,10 @@ import 'crypto.dart';
 import 'media.dart';
 
 const String kGroupId = 'tous';
-const int kMaxHops = 10;
+
+/// Nombre de relais max. 16 : une foule éparpillée en Bluetooth (80
+/// téléphones dans un grand espace) peut demander plus de 10 relais.
+const int kMaxHops = 16;
 const int kMaxFrame = 16 * 1024; // taille max d'un paquet
 const int kMaxText = 2000; // longueur max d'un message
 const Duration kMaxAge = Duration(
@@ -40,6 +43,22 @@ const int kCarryMax = 300;
 /// seconde), bien en dessous de la limite anti-spam du voisin.
 const Duration kCatchUpTick = Duration(milliseconds: 125);
 
+/// Quelqu'un est « en ligne » s'il s'est annoncé il y a moins de 75 s.
+const Duration kOnline = Duration(seconds: 75);
+
+/// Un voisin direct compte comme tel s'il s'est annoncé il y a moins de 70 s.
+const Duration kPeerFresh = Duration(seconds: 70);
+
+/// Une liste de voisins reçue (paquet 'nb') reste valable 150 s. La liste
+/// complète est redonnée toutes les 4 annonces ; entre-temps, seuls les
+/// nouveaux voisins sont signalés (tout petit paquet), et un voisin parti
+/// fait renvoyer la liste complète tout de suite.
+const Duration kNbFresh = Duration(seconds: 150);
+
+/// Au-delà de ce nombre de personnes en ligne, on s'annonce un peu moins
+/// souvent (22 s au lieu de 15 s) : moins de bruit quand il y a foule.
+const int kCrowd = 30;
+
 /// Une liaison vers un voisin (Wi-Fi local, Nearby, ou invité dans le navigateur).
 abstract class Link {
   String get key;
@@ -56,8 +75,7 @@ class Person {
   bool verified = false; // codes comparés en face à face
   bool guest = false;
   DateTime lastSeen = DateTime.now();
-  bool get online =>
-      DateTime.now().difference(lastSeen) < const Duration(seconds: 50);
+  bool get online => DateTime.now().difference(lastSeen) < kOnline;
   String get tag => shortTag(id);
 }
 
@@ -150,7 +168,7 @@ class MeshNode {
   final LinkedHashSet<String> _seen = LinkedHashSet();
   final _rng = Random.secure();
   Timer? _timer;
-  // Anti-spam : chaque liaison a un "seau" de jetons (60 paquets d'avance, +20 par seconde).
+  // Anti-spam : chaque liaison a un "seau" de jetons (120 paquets d'avance, +40 par seconde : de la marge quand il y a foule).
   final Map<String, (double, DateTime)> _buckets = {};
   int dropped = 0;
 
@@ -174,12 +192,23 @@ class MeshNode {
     _startTimer();
   }
 
+  /// Nombre de personnes en ligne (moi non compris).
+  int get onlineCount => people.values.where((p) => p.online).length;
+
+  /// Intervalle entre deux annonces : 15 s, 22 s quand il y a foule, 30 s en
+  /// arrière-plan (batterie).
+  Duration get announceEvery =>
+      Duration(seconds: _background ? 30 : (onlineCount > kCrowd ? 22 : 15));
+
   void _startTimer() {
     _timer?.cancel();
-    // Appli en arrière-plan : on s'annonce deux fois moins souvent (batterie).
-    _timer = Timer.periodic(Duration(seconds: _background ? 30 : 15), (_) {
+    final every = announceEvery;
+    _timer = Timer.periodic(every, (_) {
       rotateKeyIfNeeded();
       _announce();
+      _sendNb(full: _ticks % 4 == 3);
+      // Foule qui arrive ou qui part : on adapte le rythme.
+      if (announceEvery != every) _startTimer();
       // Toutes les 2 min (4 min en arrière-plan) : petit rattrapage avec un
       // voisin au hasard, pour retrouver un paquet perdu en route même si
       // personne n'a bougé.
@@ -210,6 +239,8 @@ class MeshNode {
     _timer = null;
     _paceTimer?.cancel();
     _paceTimer = null;
+    _nbTimer?.cancel();
+    _nbTimer = null;
     _outQ.clear();
     media?.stop();
   }
@@ -268,7 +299,7 @@ class MeshNode {
   bool _markSeen(String id) {
     if (_seen.contains(id)) return false;
     _seen.add(id);
-    if (_seen.length > 5000) _seen.remove(_seen.first);
+    if (_seen.length > 20000) _seen.remove(_seen.first);
     return true;
   }
 
@@ -276,15 +307,35 @@ class MeshNode {
 
   void addLink(Link link) {
     final isNew = !links.containsKey(link.key);
+    final wasAlone = links.isEmpty;
     links[link.key] = link;
     if (isNew) {
       // On se présente, et on présente les gens qu'on connaît déjà.
-      _announce();
-      final now = DateTime.now();
-      for (final (f, at) in _lastAnnounce.values) {
-        // Seulement les gens encore là (vus récemment).
-        if (now.difference(at) < const Duration(seconds: 50)) link.send(f);
+      // Ma dernière annonce (si elle est récente) suffit : les autres
+      // voisins l'ont déjà, elle ne refait pas le tour de tout le monde à
+      // chaque nouvelle liaison (sinon, 100 personnes qui arrivent sur un
+      // routeur = des centaines de milliers de paquets).
+      final mine = _myAnn;
+      // Si j'étais seul juste avant, je reviens : nouvelle annonce pour que
+      // tout le monde le sache. Sinon, ma dernière annonce, pour ce voisin
+      // seulement ('r' : à ne pas relayer ; ma prochaine annonce normale
+      // fera le tour).
+      if (!wasAlone && mine != null) {
+        final p = jsonDecode(mine.$1) as Map<String, dynamic>;
+        p['r'] = 1;
+        link.send(jsonEncode(p));
+      } else {
+        _announce();
       }
+      _nbSoon();
+      // On lui présente ensuite les gens qu'on connaît… sauf ceux qu'il voit
+      // déjà en direct (sur un routeur : tout le monde). On attend un peu de
+      // recevoir sa liste de voisins.
+      _presenting++;
+      Timer(const Duration(milliseconds: 4000), () {
+        _presenting--;
+        _present(link.key);
+      });
       // Un nouveau chemin (Wi-Fi ou Bluetooth) : on renvoie ce qui n'était pas parti.
       Timer(const Duration(milliseconds: 300), _resendFailed);
       // Et on rattrape ce qu'on a manqué pendant qu'on était hors de portée.
@@ -306,7 +357,150 @@ class MeshNode {
     links.remove(key);
     _outQ.remove(key);
     _linkPeer.remove(key);
+    _nb.remove(key);
+    _nbSent.remove(key);
+    _nbSoon();
     _notify();
+  }
+
+  // ---------- Relais malin : ne pas renvoyer à qui l'a déjà ----------
+  //
+  // Chaque téléphone dit à ses voisins directs qui sont SES voisins directs
+  // (paquet 'nb', jamais relayé). Quand A me fait suivre un paquet, je ne le
+  // renvoie pas à B si A et B sont voisins directs (A l'a déjà envoyé à B).
+  // Il faut que A ET B le disent : un tricheur ne peut pas faire croire qu'il
+  // est relié à tout le monde pour couper le chemin des autres. Sur un
+  // routeur avec 100 personnes, un message passe ainsi par ~100 envois au
+  // lieu de ~10 000.
+
+  /// Liste de voisins reçue sur chaque liaison : (identifiants courts, heure).
+  final Map<String, (Set<String>, DateTime)> _nb = {};
+
+  /// Ma liste de voisins telle que chaque voisin la connaît.
+  final Map<String, Set<String>> _nbSent = {};
+  Timer? _nbTimer;
+
+  /// Envois évités grâce au relais malin (pour les tests).
+  int pruned = 0;
+
+  static String _nbId(String id) => id.length > 8 ? id.substring(0, 8) : id;
+
+  /// Ma dernière annonce (paquet, heure) : redonnée telle quelle aux nouveaux voisins.
+  (String, DateTime)? _myAnn;
+
+  /// Présentations en attente (voir [addLink]).
+  int _presenting = 0;
+
+  void _present(String linkKey) {
+    final link = links[linkKey];
+    if (link == null) return;
+    final now = DateTime.now();
+    final peer = _linkPeer[linkKey]?.$1;
+    final theirs = _freshNb(linkKey, now) ?? const <String>{};
+    final out = <String>[];
+    for (final e in _lastAnnounce.entries) {
+      final (f, at) = e.value;
+      // Seulement les gens encore là (vus récemment).
+      if (now.difference(at) >= kOnline) continue;
+      if (e.key == peer || theirs.contains(_nbId(e.key))) continue;
+      // Jamais avec 'h' à 0 : le voisin croirait que c'est cette personne
+      // qui est au bout de la liaison (et choisirait mal ses chemins).
+      out.add(f.contains('"h":0,') ? f.replaceFirst('"h":0,', '"h":1,') : f);
+    }
+    // Les 20 premiers tout de suite, le reste en douceur.
+    for (final f in out.take(20)) {
+      try {
+        link.send(f);
+      } catch (_) {}
+    }
+    if (out.length > 20) _pace(linkKey, out.sublist(20));
+  }
+
+  /// Mes voisins directs (pas les invités : ils ne relaient pas).
+  Set<String> _myNeighbours(DateTime now) => {
+    for (final e in _linkPeer.entries)
+      if (links[e.key] != null &&
+          links[e.key]!.kind != 'invite' &&
+          now.difference(e.value.$2) < kPeerFresh)
+        _nbId(e.value.$1),
+  };
+
+  /// Liste de voisins à envoyer bientôt (les liaisons viennent de changer).
+  void _nbSoon() {
+    _nbTimer ??= Timer(const Duration(milliseconds: 1500), () {
+      _nbTimer = null;
+      _sendNb();
+    });
+  }
+
+  /// Donne ma liste de voisins : complète ([full], nouveau voisin, ou un
+  /// voisin est parti), sinon seulement les nouveaux venus.
+  void _sendNb({bool full = false}) {
+    final now = DateTime.now();
+    final mine = _myNeighbours(now);
+    String? fullFrame;
+    final deltas = <String, String>{};
+    for (final l in links.values.toList()) {
+      if (l.kind == 'invite') continue;
+      final last = _nbSent[l.key];
+      String frame;
+      if (full || last == null || last.any((x) => !mine.contains(x))) {
+        fullFrame ??= _nbFrame({'n': mine.toList()..sort()});
+        frame = fullFrame;
+      } else {
+        final add = mine.where((x) => !last.contains(x)).toList()..sort();
+        if (add.isEmpty) continue;
+        frame = deltas[add.join(',')] ??= _nbFrame({'a': add});
+      }
+      _nbSent[l.key] = mine;
+      try {
+        l.send(frame);
+      } catch (_) {}
+    }
+  }
+
+  String _nbFrame(Map<String, Object> body) {
+    final p = {'t': 'nb', 'id': _newId(), 'h': 0, ...body};
+    _markSeen(p['id'] as String);
+    return jsonEncode(p);
+  }
+
+  void _onNb(Map<String, dynamic> p, String fromLink) {
+    if (!links.containsKey(fromLink)) return;
+    final n = p['n'], a = p['a'];
+    Set<String> ids(List l) => {
+      for (final x in l)
+        if (x is String && x.length <= 12) x,
+    };
+    if (n is List && n.length <= 500) {
+      _nb[fromLink] = (ids(n), DateTime.now());
+    } else if (a is List && a.length <= 500) {
+      // Nouveaux voisins à ajouter à sa liste (si on l'a déjà).
+      final cur = _nb[fromLink];
+      if (cur == null) return;
+      _nb[fromLink] = ({...cur.$1, ...ids(a)}, cur.$2);
+    }
+  }
+
+  /// Pour les tests : la liste de voisins connue pour cette liaison.
+  Set<String>? neighboursOf(String linkKey) =>
+      _freshNb(linkKey, DateTime.now());
+
+  Set<String>? _freshNb(String linkKey, DateTime now) {
+    final e = _nb[linkKey];
+    if (e == null || now.difference(e.$2) >= kNbFresh) return null;
+    return e.$1;
+  }
+
+  /// Vrai si [prev] (la personne qui vient de me donner le paquet) l'a forcément déjà envoyé au bout de la liaison [l].
+  bool _coveredBy(String? prev, Set<String>? prevNb, Link l, DateTime now) {
+    if (prev == null || prevNb == null) return false;
+    final peer = _linkPeer[l.key];
+    if (peer == null || now.difference(peer.$2) >= kPeerFresh) return false;
+    if (peer.$1 == prev) return true; // c'est lui-même
+    if (!prevNb.contains(_nbId(peer.$1))) return false;
+    final theirs = _freshNb(l.key, now);
+    return theirs != null && theirs.contains(_nbId(prev));
   }
 
   // ---------- Rattrapage (messages manqués hors de portée) ----------
@@ -486,7 +680,7 @@ class MeshNode {
   }
 
   /// Rattrapage en cours vers au moins un voisin.
-  bool get catchUpPending => _outQ.isNotEmpty;
+  bool get catchUpPending => _outQ.isNotEmpty || _presenting > 0;
 
   final Map<String, DateTime> _lastNotice = {};
 
@@ -513,7 +707,14 @@ class MeshNode {
 
   void _notePeer(String linkKey, String src) {
     if (src == myId || !links.containsKey(linkKey)) return;
+    final old = _linkPeer[linkKey];
     _linkPeer[linkKey] = (src, DateTime.now());
+    // Nouveau voisin direct : ma liste de voisins change, je la redonne.
+    if (old == null ||
+        old.$1 != src ||
+        DateTime.now().difference(old.$2) >= kPeerFresh) {
+      _nbSoon();
+    }
   }
 
   void _notePeerChecked(String linkKey, Map<String, dynamic> p) {
@@ -532,6 +733,14 @@ class MeshNode {
 
   /// Personne directement au bout de cette liaison (null si inconnue).
   String? peerOn(String linkKey) => _linkPeer[linkKey]?.$1;
+
+  /// Vrai si la personne au bout de cette liaison Bluetooth est aussi
+  /// joignable en direct par le Wi-Fi : la liaison Bluetooth est alors en
+  /// trop, on peut la libérer pour quelqu'un d'autre.
+  bool redundantLink(String linkKey) {
+    final l = links[linkKey];
+    return l != null && _skipBulk(l, DateTime.now());
+  }
 
   /// Vrai si [peer] est joignable en direct par le Wi-Fi (routeur, box…).
   bool _onWifi(String peer, DateTime now) => _linkPeer.entries.any(
@@ -573,9 +782,18 @@ class MeshNode {
     final bulk = frame.startsWith('{"t":"fc"');
     final now = DateTime.now();
     final fromNet = except == null ? null : lanNet(except);
+    final prevPeer = except == null ? null : _linkPeer[except];
+    final prev = prevPeer != null && now.difference(prevPeer.$2) < kPeerFresh
+        ? prevPeer.$1
+        : null;
+    final prevNb = except == null ? null : _freshNb(except, now);
     for (final l in links.values.toList()) {
       if (l.key == except) continue;
       if (bulk && _skipBulk(l, now)) continue;
+      if (_coveredBy(prev, prevNb, l, now)) {
+        pruned++;
+        continue;
+      }
       // Morceau de photo reçu d'un voisin du même routeur : les autres
       // voisins de ce routeur l'ont déjà reçu directement de lui. Le refaire
       // suivre ne ferait qu'encombrer le Wi-Fi (s'il en manque, ils le
@@ -610,7 +828,9 @@ class MeshNode {
     final head = _idHead.firstMatch(
       frame.length > 90 ? frame.substring(0, 90) : frame,
     );
-    if (head != null && _seen.contains(head[1]) && !frame.contains('"ann"')) {
+    if (head != null &&
+        _seen.contains(head[1]) &&
+        (!frame.contains('"ann"') || !frame.contains('"h":0,'))) {
       return;
     }
     if (!(isChunk ? _allowChunk(fromLink) : _allow(fromLink))) {
@@ -629,6 +849,11 @@ class MeshNode {
     // la fait jamais suivre.
     if (p['t'] == 'syn') {
       if (_markSeen(id)) _onSyn(p, fromLink);
+      return;
+    }
+    // Liste des voisins de mon voisin : pour lui seul, jamais relayée.
+    if (p['t'] == 'nb') {
+      if (_markSeen(id)) _onNb(p, fromLink);
       return;
     }
     if (!_markSeen(id)) {
@@ -654,7 +879,8 @@ class MeshNode {
     if (!ok) return;
     if (p['t'] == 'dm') _carryFrame(id, frame);
     if (p['t'] == 'ann' && hops == 0) _notePeer(fromLink, p['src'] as String);
-    if (hops + 1 < kMaxHops) {
+    // 'r' : annonce redonnée à un seul nouveau voisin, pas à relayer.
+    if (hops + 1 < kMaxHops && p['r'] != 1) {
       p['h'] = hops + 1;
       _flood(jsonEncode(p), except: fromLink);
     }
@@ -685,9 +911,9 @@ class MeshNode {
 
   bool _allow(String link) {
     final now = DateTime.now();
-    final (tokens, at) = _buckets[link] ?? (60.0, now);
-    final t = (tokens + now.difference(at).inMilliseconds / 50)
-        .clamp(0, 60)
+    final (tokens, at) = _buckets[link] ?? (120.0, now);
+    final t = (tokens + now.difference(at).inMilliseconds / 25)
+        .clamp(0, 120)
         .toDouble();
     if (t < 1) {
       _buckets[link] = (t, now);
@@ -1081,6 +1307,7 @@ class MeshNode {
     p['sig'] = me.sign(annFields(p));
     final frame = jsonEncode(p);
     _markSeen(p['id'] as String);
+    _myAnn = (frame, DateTime.now());
     _flood(frame);
   }
 

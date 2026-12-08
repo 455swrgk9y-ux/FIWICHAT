@@ -1,5 +1,5 @@
 // FIWICHAT - mode invité.
-// Le téléphone crée un réseau Wi-Fi "DIRECT-FC-FIWICHAT". Quelqu'un sans l'appli
+// Le téléphone crée un réseau Wi-Fi "DIRECT-FC-FIWICHAT-XXXX". Quelqu'un sans l'appli
 // s'y connecte puis ouvre la page http://192.168.49.1:8080 dans son navigateur.
 // La page invité est un vrai membre du maillage : elle a sa propre clé et
 // chiffre/déchiffre elle-même ses messages privés. Le téléphone hôte ne fait

@@ -1,0 +1,171 @@
+@Timeout(Duration(minutes: 4))
+library;
+
+// Foule : relais malin (sans se faire piéger), priorité aux messages sur les
+// photos, et beaucoup de monde avec un mauvais signal.
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:fiwichat/link_queue.dart';
+import 'package:fiwichat/mesh.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'sim.dart';
+
+void main() {
+  test(
+    'un tricheur qui se dit relié à tout le monde ne coupe personne',
+    () async {
+      final net = SimNet();
+      for (final n in ['A', 'L', 'C', 'D']) {
+        net.add(n);
+      }
+      net.link('A', 'L');
+      net.link('L', 'C');
+      net.link('C', 'D');
+      await Future.delayed(const Duration(seconds: 3));
+      await net.settle();
+      // L prétend être relié à D (c'est faux).
+      final fake = jsonEncode({
+        't': 'nb',
+        'id': 'faux-nb-1',
+        'h': 0,
+        'n': [net.id('D').substring(0, 8), net.id('A').substring(0, 8)],
+      });
+      net.nodes['C']!.receive(fake, 'wifi:L');
+      net.nodes['A']!.send(kGroupId, 'pour tout le monde');
+      await net.settle();
+      expect(net.texts('D'), contains('pour tout le monde'));
+      net.stop();
+    },
+  );
+
+  test(
+    'sur un routeur, chacun reçoit une seule copie (pas une par voisin)',
+    () async {
+      final net = SimNet();
+      const n = 12;
+      final names = [for (var i = 0; i < n; i++) 'r$i'];
+      for (final a in names) {
+        net.add(a);
+      }
+      for (var i = 0; i < n; i++) {
+        for (var j = i + 1; j < n; j++) {
+          net.link(names[i], names[j]);
+        }
+      }
+      await Future.delayed(const Duration(seconds: 3));
+      await net.settle();
+      final before = net.frames('grp').length;
+      net.nodes['r3']!.send(kGroupId, 'hello');
+      await net.settle();
+      expect(net.frames('grp').length - before, n - 1);
+      for (final a in names) {
+        expect(net.texts(a), contains('hello'));
+      }
+      expect(net.nodes['r5']!.pruned, greaterThan(0));
+      net.stop();
+    },
+  );
+
+  test('Wi-Fi + Bluetooth mélangés, une liaison qui casse : tout arrive quand même', () async {
+    final net = SimNet();
+    for (final n in ['A', 'B', 'C', 'D', 'E']) {
+      net.add(n);
+    }
+    // A, B, C sur le routeur ; C relié à D en Bluetooth, D à E ; B aussi à D.
+    net.link('A', 'B');
+    net.link('A', 'C');
+    net.link('B', 'C');
+    net.link('C', 'D', kind: 'proche');
+    net.link('B', 'D', kind: 'proche');
+    net.link('D', 'E', kind: 'proche');
+    await Future.delayed(const Duration(seconds: 3));
+    await net.settle();
+    net.nodes['A']!.send(kGroupId, 'un');
+    await net.settle();
+    for (final n in ['B', 'C', 'D', 'E']) {
+      expect(net.texts(n), contains('un'), reason: n);
+    }
+    // La liaison C-D casse : le message suivant passe par B.
+    net.cut('C', 'D', kind: 'proche');
+    net.nodes['A']!.send(kGroupId, 'deux');
+    await net.settle();
+    for (final n in ['B', 'C', 'D', 'E']) {
+      expect(net.texts(n), contains('deux'), reason: n);
+    }
+    net.stop();
+  });
+
+  test(
+    '30 personnes, 10 % des paquets perdus : le rattrapage complète tout',
+    () async {
+      final net = SimNet();
+      const n = 30;
+      final names = [for (var i = 0; i < n; i++) 'x$i'];
+      for (final a in names) {
+        net.add(a);
+      }
+      for (var i = 0; i < n; i++) {
+        for (var j = i + 1; j < n; j++) {
+          net.link(names[i], names[j]);
+        }
+      }
+      await Future.delayed(const Duration(seconds: 3));
+      await net.settle();
+      net.loss = 0.1;
+      for (var k = 0; k < 5; k++) {
+        net.nodes[names[k]]!.send(kGroupId, 'msg $k');
+      }
+      await net.settle();
+      net.loss = 0;
+      // Chacun demande un rattrapage (comme toutes les 2 minutes en vrai).
+      for (final a in names) {
+        net.nodes[a]!.syncNow();
+      }
+      await net.settle();
+      for (final a in names) {
+        for (var k = 0; k < 5; k++) {
+          expect(net.texts(a), contains('msg $k'), reason: '$a msg $k');
+        }
+      }
+      net.stop();
+    },
+  );
+
+  test('un message passe avant les morceaux de photo en attente', () async {
+    final written = <String>[];
+    final gate = <Completer<void>>[];
+    final q = LinkQueue((frames) {
+      written.addAll(frames);
+      final c = Completer<void>();
+      gate.add(c);
+      return c.future;
+    });
+    for (var i = 0; i < 20; i++) {
+      q.push('{"t":"fc","id":"c$i"}');
+    }
+    unawaited(q.pump());
+    await Future.delayed(Duration.zero);
+    // Un lot de morceaux part ; pendant ce temps un message arrive.
+    q.push('{"t":"grp","id":"texte"}');
+    gate.removeAt(0).complete();
+    await Future.delayed(Duration.zero);
+    expect(written[3], '{"t":"grp","id":"texte"}');
+    while (gate.isNotEmpty) {
+      gate.removeAt(0).complete();
+      await Future.delayed(Duration.zero);
+    }
+    expect(written.length, 21);
+  });
+
+  test('file pleine : on jette les vieux morceaux de photo, jamais les messages d\'abord', () {
+    final q = LinkQueue((_) async {}, maxBulk: 5);
+    for (var i = 0; i < 10; i++) {
+      q.push('{"t":"fc","id":"c$i"}');
+    }
+    q.push('{"t":"grp","id":"m"}');
+    expect(q.length, 6);
+    expect(q.dropped, 5);
+  });
+}
