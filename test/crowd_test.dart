@@ -63,6 +63,54 @@ void main() {
   });
 
   test(
+    'une chaîne de 6 qui s\'allume d\'un coup : chacun connaît la clé de tous',
+    () async {
+      final net = SimNet();
+      final names = ['A', 'B', 'C', 'D', 'E', 'F'];
+      for (final n in names) {
+        net.add(n);
+      }
+      for (var i = 0; i < names.length - 1; i++) {
+        net.link(names[i], names[i + 1]);
+      }
+      await net.settle();
+      for (final x in names) {
+        for (final y in names) {
+          if (x == y) continue;
+          expect(
+            net.nodes[x]!.people[net.id(y)]?.encId,
+            isNotNull,
+            reason: '$x connaît $y',
+          );
+        }
+      }
+      net.stop();
+    },
+  );
+
+  test('message privé reçu avant la clé de l\'expéditeur : l\'accusé part quand même', () async {
+    final net = SimNet();
+    for (final n in ['A', 'B']) {
+      net.add(n);
+    }
+    net.link('A', 'B');
+    await net.settle();
+    final b = net.nodes['B']!;
+    // B oublie la clé de A (comme s'il n'avait pas encore reçu son annonce).
+    b.people[net.id('A')]!.encId = null;
+    net.nodes['A']!.send(net.id('B'), 'coucou');
+    await net.settle();
+    expect(net.texts('B', net.id('A')), ['coucou']);
+    final mine = net.nodes['A']!.conversations[net.id('B')]!.single;
+    expect(mine.delivered, isFalse);
+    // L'annonce suivante de A arrive : l'accusé part.
+    net.nodes['A']!.rename('A');
+    await net.settle();
+    expect(mine.delivered, isTrue);
+    net.stop();
+  });
+
+  test(
     'un paquet apporté par un rattrapage est toujours refait suivre',
     () async {
       final net = SimNet();
