@@ -1,0 +1,19 @@
+name: Tests (avant de publier)
+
+# Vérifie chaque proposition de changement AVANT qu'elle arrive dans main
+# (la construction de l'appli, elle, ne se fait que sur main).
+on:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.1
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test

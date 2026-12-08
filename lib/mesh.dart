@@ -409,7 +409,9 @@ class MeshNode {
       if (e.key == peer || theirs.contains(_nbId(e.key))) continue;
       // Jamais avec 'h' à 0 : le voisin croirait que c'est cette personne
       // qui est au bout de la liaison (et choisirait mal ses chemins).
-      out.add(f.contains('"h":0,') ? f.replaceFirst('"h":0,', '"h":1,') : f);
+      // 'bf' : envoyé à ce voisin seul (pas à tout le monde), voir [_flood].
+      final g = f.contains('"h":0,') ? f.replaceFirst('"h":0,', '"h":1,') : f;
+      out.add(g.endsWith('}') ? '${g.substring(0, g.length - 1)},"bf":1}' : g);
     }
     // Les 20 premiers tout de suite, le reste en douceur.
     for (final f in out.take(20)) {
@@ -782,7 +784,10 @@ class MeshNode {
   int linkCount(String kind) =>
       links.values.where((l) => l.kind == kind).length;
 
-  void _flood(String frame, {String? except}) {
+  /// [prune] : faux pour un paquet que le voisin d'avant m'a envoyé à MOI
+  /// seul (rattrapage, présentation, marqués 'bf') : ses autres voisins ne
+  /// l'ont pas forcément reçu, il faut donc le leur faire suivre.
+  void _flood(String frame, {String? except, bool prune = true}) {
     final bulk = frame.startsWith('{"t":"fc"');
     final now = DateTime.now();
     final fromNet = except == null ? null : lanNet(except);
@@ -794,7 +799,7 @@ class MeshNode {
     for (final l in links.values.toList()) {
       if (l.key == except) continue;
       if (bulk && _skipBulk(l, now)) continue;
-      if (_coveredBy(prev, prevNb, l, now)) {
+      if (prune && _coveredBy(prev, prevNb, l, now)) {
         pruned++;
         continue;
       }
@@ -886,7 +891,7 @@ class MeshNode {
     // 'r' : annonce redonnée à un seul nouveau voisin, pas à relayer.
     if (hops + 1 < kMaxHops && p['r'] != 1) {
       p['h'] = hops + 1;
-      _flood(jsonEncode(p), except: fromLink);
+      _flood(jsonEncode(p), except: fromLink, prune: p['bf'] != 1);
     }
   }
 

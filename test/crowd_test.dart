@@ -63,6 +63,33 @@ void main() {
   });
 
   test(
+    'un paquet apporté par un rattrapage est toujours refait suivre',
+    () async {
+      final net = SimNet();
+      for (final n in ['S', 'X', 'P0', 'P', 'Q']) {
+        net.add(n);
+      }
+      net.link('P0', 'P');
+      net.link('P0', 'Q');
+      net.link('P', 'Q');
+      net.link('S', 'X'); // S écrit loin de là ; on récupère son paquet signé.
+      await Future.delayed(const Duration(seconds: 3));
+      await net.settle();
+      net.nodes['S']!.send(kGroupId, 'rattrapé');
+      await net.settle();
+      final frame = net.frames('grp').first.$4;
+      final p = SimNet.decode(frame)..['bf'] = 1;
+      // P0 l'apporte à P seul (réponse à sa demande de rattrapage) : Q ne l'a
+      // pas, même si P0 et Q sont voisins. P doit le faire suivre à Q.
+      net.nodes['P']!.receive(jsonEncode(p), 'wifi:P0');
+      await net.settle();
+      expect(net.texts('P'), contains('rattrapé'));
+      expect(net.texts('Q'), contains('rattrapé'));
+      net.stop();
+    },
+  );
+
+  test(
     'sur un routeur, chacun reçoit une seule copie (pas une par voisin)',
     () async {
       final net = SimNet();
