@@ -24,12 +24,14 @@ void main() {
     host = MeshNode(me: Identity.generate(), myName: 'Hôte');
     tmp = await Directory.systemTemp.createTemp('fiwi');
     apk = null;
-    server = await serveGuests(host,
-        html: '<html>page invité</html>',
-        nacl: '/* nacl */',
-        apkPath: () => apk,
-        address: InternetAddress.loopbackIPv4,
-        port: 0);
+    server = await serveGuests(
+      host,
+      html: '<html>page invité</html>',
+      nacl: '/* nacl */',
+      apkPath: () => apk,
+      address: InternetAddress.loopbackIPv4,
+      port: 0,
+    );
   });
 
   tearDown(() async {
@@ -43,11 +45,15 @@ void main() {
   });
 
   test("l'appli se télécharge depuis le téléphone, sans internet", () async {
-    final f = File('${tmp.path}/base.apk')..writeAsBytesSync(List.generate(300000, (i) => i % 251));
+    final f = File('${tmp.path}/base.apk')
+      ..writeAsBytesSync(List.generate(300000, (i) => i % 251));
     apk = f.path;
     final r = await get('/fiwichat.apk');
     expect(r.statusCode, 200);
-    expect(r.headers.contentType?.mimeType, 'application/vnd.android.package-archive');
+    expect(
+      r.headers.contentType?.mimeType,
+      'application/vnd.android.package-archive',
+    );
     expect(r.headers.value('content-disposition'), contains('fiwichat.apk'));
     final bytes = await r.fold<List<int>>([], (a, b) => a..addAll(b));
     expect(bytes, f.readAsBytesSync());
@@ -62,11 +68,14 @@ void main() {
     expect(html, contains('Installer quand même'));
   });
 
-  test("sans APK (ex. iPhone), un message clair au lieu d'une erreur", () async {
-    final r = await get('/fiwichat.apk');
-    expect(r.statusCode, 404);
-    expect(await utf8.decodeStream(r), contains('Android'));
-  });
+  test(
+    "sans APK (ex. iPhone), un message clair au lieu d'une erreur",
+    () async {
+      final r = await get('/fiwichat.apk');
+      expect(r.statusCode, 404);
+      expect(await utf8.decodeStream(r), contains('Android'));
+    },
+  );
 
   test("un invité rejoint le maillage par la page", () async {
     final ws = await WebSocket.connect('ws://127.0.0.1:${server.port}/ws');
