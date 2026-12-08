@@ -373,6 +373,22 @@ void main() {
       final mine = net.nodes[from]!.conversations[net.id(to)]!.firstWhere(
         (m) => m.text == t,
       );
+      if (!mine.delivered) {
+        // DIAG temporaire
+        final f = net.nodes[to]!, b = net.nodes[from]!;
+        // ignore: avoid_print
+        print('DIAG $t: to knows from enc=${f.people[b.myId]?.encId != null} '
+            'from knows to enc=${b.people[f.myId]?.encId != null} '
+            'dmFrames=${net.frames('dm').length} '
+            'links=${{for (final n in names) n: net.nodes[n]!.links.keys.toList()}} '
+            'pruned=${{for (final n in names) n: net.nodes[n]!.pruned}} '
+            'dropped=${{for (final n in names) n: net.nodes[n]!.dropped}}');
+        final convo = f.conversations[b.myId]!;
+        // ignore: avoid_print
+        print('DIAG convo at to: ${convo.map((m) => '${m.text}/${m.mine}').toList()}');
+        // ignore: avoid_print
+        print('DIAG from convo: ${b.conversations[f.myId]!.map((m) => '${m.text}/${m.delivered}').toList()}');
+      }
       expect(mine.delivered, isTrue, reason: 'accusé pour $t');
     }
   }, timeout: const Timeout(Duration(minutes: 3)));
