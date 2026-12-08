@@ -359,7 +359,11 @@ class MeshNode {
     _linkPeer.remove(key);
     _nb.remove(key);
     _nbSent.remove(key);
-    _nbSoon();
+    // Un voisin en moins : on le dit TOUT DE SUITE aux autres. Sinon, pendant
+    // quelques secondes, ils croiraient que ce voisin reçoit encore nos
+    // paquets et ne les lui feraient plus suivre (un paquet pourrait se
+    // perdre jusqu'au prochain rattrapage).
+    _sendNb();
     _notify();
   }
 

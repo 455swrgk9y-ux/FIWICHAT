@@ -40,6 +40,28 @@ void main() {
     },
   );
 
+  test('une liaison qui vient de casser : les autres le savent tout de suite', () async {
+    final net = SimNet();
+    for (final n in ['S', 'A', 'B', 'Q']) {
+      net.add(n);
+    }
+    net.link('S', 'A');
+    net.link('A', 'B');
+    net.link('A', 'Q');
+    net.link('B', 'Q');
+    await Future.delayed(const Duration(seconds: 3));
+    await net.settle();
+    net.nodes['S']!.send(kGroupId, 'avant');
+    await net.settle();
+    expect(net.texts('Q'), contains('avant'));
+    // A perd Q, et S écrit aussitôt : B doit faire suivre à Q (A ne peut plus).
+    net.cut('A', 'Q');
+    net.nodes['S']!.send(kGroupId, 'juste après');
+    await net.settle();
+    expect(net.texts('Q'), contains('juste après'));
+    net.stop();
+  });
+
   test(
     'sur un routeur, chacun reçoit une seule copie (pas une par voisin)',
     () async {
