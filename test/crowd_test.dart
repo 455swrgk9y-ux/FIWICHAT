@@ -63,6 +63,81 @@ void main() {
   });
 
   test(
+    'une chaîne de 6 qui s\'allume d\'un coup : chacun connaît la clé de tous',
+    () async {
+      final net = SimNet();
+      final names = ['A', 'B', 'C', 'D', 'E', 'F'];
+      for (final n in names) {
+        net.add(n);
+      }
+      for (var i = 0; i < names.length - 1; i++) {
+        net.link(names[i], names[i + 1]);
+      }
+      await net.settle();
+      for (final x in names) {
+        for (final y in names) {
+          if (x == y) continue;
+          expect(
+            net.nodes[x]!.people[net.id(y)]?.encId,
+            isNotNull,
+            reason: '$x connaît $y',
+          );
+        }
+      }
+      net.stop();
+    },
+  );
+
+  test('message privé reçu avant la clé de l\'expéditeur : l\'accusé part quand même', () async {
+    final net = SimNet();
+    for (final n in ['A', 'B']) {
+      net.add(n);
+    }
+    net.link('A', 'B');
+    await net.settle();
+    final b = net.nodes['B']!;
+    // B oublie la clé de A (comme s'il n'avait pas encore reçu son annonce).
+    b.people[net.id('A')]!.encId = null;
+    net.nodes['A']!.send(net.id('B'), 'coucou');
+    await net.settle();
+    expect(net.texts('B', net.id('A')), ['coucou']);
+    final mine = net.nodes['A']!.conversations[net.id('B')]!.single;
+    expect(mine.delivered, isFalse);
+    // L'annonce suivante de A arrive : l'accusé part.
+    net.nodes['A']!.rename('A');
+    await net.settle();
+    expect(mine.delivered, isTrue);
+    net.stop();
+  });
+
+  test(
+    'un paquet apporté par un rattrapage est toujours refait suivre',
+    () async {
+      final net = SimNet();
+      for (final n in ['S', 'X', 'P0', 'P', 'Q']) {
+        net.add(n);
+      }
+      net.link('P0', 'P');
+      net.link('P0', 'Q');
+      net.link('P', 'Q');
+      net.link('S', 'X'); // S écrit loin de là ; on récupère son paquet signé.
+      await Future.delayed(const Duration(seconds: 3));
+      await net.settle();
+      net.nodes['S']!.send(kGroupId, 'rattrapé');
+      await net.settle();
+      final frame = net.frames('grp').first.$4;
+      final p = SimNet.decode(frame)..['bf'] = 1;
+      // P0 l'apporte à P seul (réponse à sa demande de rattrapage) : Q ne l'a
+      // pas, même si P0 et Q sont voisins. P doit le faire suivre à Q.
+      net.nodes['P']!.receive(jsonEncode(p), 'wifi:P0');
+      await net.settle();
+      expect(net.texts('P'), contains('rattrapé'));
+      expect(net.texts('Q'), contains('rattrapé'));
+      net.stop();
+    },
+  );
+
+  test(
     'sur un routeur, chacun reçoit une seule copie (pas une par voisin)',
     () async {
       final net = SimNet();

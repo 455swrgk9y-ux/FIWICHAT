@@ -241,6 +241,8 @@ class MeshNode {
     _paceTimer = null;
     _nbTimer?.cancel();
     _nbTimer = null;
+    _resyncTimer?.cancel();
+    _resyncTimer = null;
     _outQ.clear();
     media?.stop();
   }
@@ -364,7 +366,39 @@ class MeshNode {
     // paquets et ne les lui feraient plus suivre (un paquet pourrait se
     // perdre jusqu'au prochain rattrapage).
     _sendNb();
+    _resyncSoon();
     _notify();
+  }
+
+  Timer? _resyncTimer;
+  DateTime? _lastLossSync;
+
+  /// Une liaison vient de tomber : un paquet était peut-être en route sur
+  /// elle (perdu), et les voisins, qui comptaient sur elle, ne me l'ont pas
+  /// refait suivre. Dans 2 s, petit rattrapage avec deux voisins au hasard
+  /// (au plus une fois toutes les 10 s) au lieu d'attendre le rattrapage
+  /// régulier de 2 minutes.
+  void _resyncSoon() {
+    if (_resyncTimer != null) return;
+    final now = DateTime.now();
+    final last = _lastLossSync;
+    final wait =
+        last == null || now.difference(last) >= const Duration(seconds: 10)
+        ? const Duration(seconds: 2)
+        : const Duration(seconds: 10) -
+              now.difference(last) +
+              const Duration(seconds: 2);
+    _resyncTimer = Timer(wait, () {
+      _resyncTimer = null;
+      _lastLossSync = DateTime.now();
+      final ls = links.values.where((l) => l.kind != 'invite').toList()
+        ..shuffle(_rng);
+      for (final l in ls.take(2)) {
+        try {
+          l.send(_synFrame());
+        } catch (_) {}
+      }
+    });
   }
 
   // ---------- Relais malin : ne pas renvoyer à qui l'a déjà ----------
@@ -409,7 +443,13 @@ class MeshNode {
       if (e.key == peer || theirs.contains(_nbId(e.key))) continue;
       // Jamais avec 'h' à 0 : le voisin croirait que c'est cette personne
       // qui est au bout de la liaison (et choisirait mal ses chemins).
-      out.add(f.contains('"h":0,') ? f.replaceFirst('"h":0,', '"h":1,') : f);
+      // 'bf' : envoyé à ce voisin seul (pas à tout le monde), voir [_flood].
+      final g = f.contains('"h":0,') ? f.replaceFirst('"h":0,', '"h":1,') : f;
+      out.add(
+        g.endsWith('}') && !g.contains('"bf":1')
+            ? '${g.substring(0, g.length - 1)},"bf":1}'
+            : g,
+      );
     }
     // Les 20 premiers tout de suite, le reste en douceur.
     for (final f in out.take(20)) {
@@ -782,7 +822,10 @@ class MeshNode {
   int linkCount(String kind) =>
       links.values.where((l) => l.kind == kind).length;
 
-  void _flood(String frame, {String? except}) {
+  /// [prune] : faux pour un paquet que le voisin d'avant m'a envoyé à MOI
+  /// seul (rattrapage, présentation, marqués 'bf') : ses autres voisins ne
+  /// l'ont pas forcément reçu, il faut donc le leur faire suivre.
+  void _flood(String frame, {String? except, bool prune = true}) {
     final bulk = frame.startsWith('{"t":"fc"');
     final now = DateTime.now();
     final fromNet = except == null ? null : lanNet(except);
@@ -794,7 +837,7 @@ class MeshNode {
     for (final l in links.values.toList()) {
       if (l.key == except) continue;
       if (bulk && _skipBulk(l, now)) continue;
-      if (_coveredBy(prev, prevNb, l, now)) {
+      if (prune && _coveredBy(prev, prevNb, l, now)) {
         pruned++;
         continue;
       }
@@ -886,7 +929,7 @@ class MeshNode {
     // 'r' : annonce redonnée à un seul nouveau voisin, pas à relayer.
     if (hops + 1 < kMaxHops && p['r'] != 1) {
       p['h'] = hops + 1;
-      _flood(jsonEncode(p), except: fromLink);
+      _flood(jsonEncode(p), except: fromLink, prune: p['bf'] != 1);
     }
   }
 
@@ -1066,10 +1109,30 @@ class MeshNode {
       ..encId = x
       ..guest = p['guest'] == true
       ..lastSeen = DateTime.now();
-    _lastAnnounce[src] = (frame, DateTime.now());
+    // Une annonce « pour ce voisin seul » ('r') est gardée sans cette marque :
+    // quand je la présente plus tard à d'autres, elle doit pouvoir continuer
+    // son chemin (sinon les gens au bout de la chaîne ne connaissent pas
+    // cette personne et ne peuvent pas lui écrire en privé).
+    _lastAnnounce[src] = (
+      p['r'] == 1 ? jsonEncode(Map.of(p)..remove('r')) : frame,
+      DateTime.now(),
+    );
     if (wasAway) resendPending(src);
+    _sendLateAcks(src);
     _notify();
     return true;
+  }
+
+  /// Accusés de réception en attente de la clé de l'expéditeur.
+  final Map<String, Set<String>> _lateAcks = {};
+
+  void _sendLateAcks(String src) {
+    final mids = _lateAcks.remove(src);
+    if (mids == null) return;
+    for (final mid in mids) {
+      final ack = _seal({'ack': mid}, src);
+      if (ack != null) _flood(ack);
+    }
   }
 
   /// Paquet mal signé : refusé, et son identifiant n'est PAS retenu, sinon
@@ -1232,6 +1295,12 @@ class MeshNode {
     final dup =
         opened.mid != null && convo.any((m) => !m.mine && m.mid == opened.mid);
     // On répond "bien reçu", lui aussi chiffré : les relais ne voient pas la différence.
+    // Clé de l'expéditeur pas encore connue : l'accusé partira dès que son
+    // annonce arrivera (sinon il croirait le message jamais reçu).
+    if (opened.mid != null && person.encId == null) {
+      final later = _lateAcks.putIfAbsent(opened.fromId, () => <String>{});
+      if (_lateAcks.length <= 200 && later.length < 50) later.add(opened.mid!);
+    }
     if (opened.mid != null && person.encId != null) {
       final ack = _seal({'ack': opened.mid}, opened.fromId);
       if (ack != null) _flood(ack);
