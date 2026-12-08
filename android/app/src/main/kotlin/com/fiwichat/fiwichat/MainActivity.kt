@@ -32,7 +32,10 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     companion object {
         // Android impose que le nom d'un réseau Wi-Fi Direct commence par "DIRECT-xy-".
-        const val GUEST_SSID = "DIRECT-FC-FIWICHAT"
+        // Suivi de 4 caractères au hasard à chaque ouverture : plusieurs
+        // téléphones peuvent accueillir des invités côte à côte (chacun son
+        // réseau, environ 8 invités par téléphone) sans se mélanger.
+        const val GUEST_SSID_PREFIX = "DIRECT-FC-FIWICHAT-"
         const val GROUP_OWNER_IP = "192.168.49.1"
     }
 
@@ -388,8 +391,9 @@ class MainActivity : FlutterActivity() {
         val alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
         val rng = SecureRandom()
         val password = (1..10).map { alphabet[rng.nextInt(alphabet.length)] }.joinToString("")
+        val ssid = GUEST_SSID_PREFIX + (1..4).map { alphabet[rng.nextInt(alphabet.length)] }.joinToString("").uppercase()
         val config = WifiP2pConfig.Builder()
-            .setNetworkName(GUEST_SSID)
+            .setNetworkName(ssid)
             .setPassphrase(password)
             .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
             .enablePersistentMode(false)
@@ -404,7 +408,7 @@ class MainActivity : FlutterActivity() {
                     guestOpen = true
                     updateBinding()
                     result.success(
-                        mapOf("ssid" to GUEST_SSID, "password" to password, "ip" to GROUP_OWNER_IP)
+                        mapOf("ssid" to ssid, "password" to password, "ip" to GROUP_OWNER_IP)
                     )
                 }
 

@@ -21,6 +21,7 @@ import 'dart:typed_data';
 import 'package:nearby_connections/nearby_connections.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import 'link_queue.dart';
 import 'mesh.dart';
 
 const _serviceId = 'com.fiwichat.mesh';
@@ -46,11 +47,26 @@ class NearbyLink implements Link {
   String get key => 'nb:$endpointId';
   @override
   String get kind => 'proche';
+
+  /// Un paquet à la fois vers le Bluetooth, messages avant photos : un
+  /// message n'attend plus derrière tous les morceaux d'une vidéo.
+  late final LinkQueue queue = LinkQueue(
+    (frames) async {
+      for (final f in frames) {
+        await Nearby().sendBytesPayload(
+          endpointId,
+          Uint8List.fromList(utf8.encode(f)),
+        );
+      }
+    },
+    onError: (_) => onError?.call(endpointId),
+    maxBulk: 60,
+  );
+
   @override
   void send(String frame) {
-    Nearby()
-        .sendBytesPayload(endpointId, Uint8List.fromList(utf8.encode(frame)))
-        .catchError((_) => onError?.call(endpointId));
+    queue.push(frame);
+    queue.pump();
   }
 }
 
@@ -80,6 +96,24 @@ class NearbyTransport {
   /// Pour chaque téléphone relié : son nom et le dernier paquet reçu de lui.
   final Map<String, String> _names = {};
   final Map<String, DateTime> _lastRx = {};
+
+  /// Le Bluetooth d'un téléphone ne tient pas des dizaines de liaisons : au
+  /// milieu d'une foule, on appelle au plus 5 voisins, et on en accepte au
+  /// plus 7 (de la place pour les nouveaux venus). Le maillage relie les
+  /// autres de proche en proche.
+  static const int kCallMax = 5;
+  static const int kAcceptMax = 7;
+
+  int get _busyCount => _connected.length + _connecting.length;
+
+  /// Une liaison vers quelqu'un qu'on joint déjà par le Wi-Fi (à libérer en
+  /// premier quand c'est plein).
+  String? _redundant() {
+    for (final id in _connected) {
+      if (mesh.redundantLink('nb:$id')) return id;
+    }
+    return null;
+  }
 
   /// Une liaison qui ne reçoit plus rien depuis 75 s est à moitié cassée
   /// (un seul des deux téléphones la croit ouverte) : on la refait.
@@ -162,7 +196,9 @@ class NearbyTransport {
           if (_connected.contains(id)) return;
           _seen[id] = _Seen(theirName);
           _names[id] = theirName;
-          if (shouldInitiate(token, theirName)) _call(id);
+          if (shouldInitiate(token, theirName) && _busyCount < kCallMax) {
+            _call(id);
+          }
         },
         onEndpointLost: (id) {
           if (id != null) _seen.remove(id);
@@ -191,6 +227,8 @@ class NearbyTransport {
     for (final e in _seen.entries.toList()) {
       final id = e.key, s = e.value;
       if (_connected.contains(id) || _connecting.contains(id)) continue;
+      // Déjà assez de voisins : on laisse les autres nous appeler.
+      if (_busyCount >= kCallMax) break;
       // Si c'est à l'autre d'appeler, on lui laisse 8 secondes.
       final mine = shouldInitiate(token, s.name);
       if (!mine && now.difference(s.found) < const Duration(seconds: 8)) {
@@ -226,8 +264,20 @@ class NearbyTransport {
   }
 
   void _onInitiated(String id, ConnectionInfo info) {
-    _connecting.add(id);
     _names[id] = info.endpointName;
+    // Plein : on libère une liaison en trop (déjà joint par le Wi-Fi), sinon
+    // on refuse poliment ; le nouveau venu se reliera à un autre voisin.
+    if (!_connecting.contains(id) && _busyCount >= kAcceptMax) {
+      final spare = _redundant();
+      if (spare == null) {
+        Nearby().rejectConnection(id).catchError((_) => false);
+        return;
+      }
+      // Elle n'est pas rappelée : cette personne reste joignable par le Wi-Fi.
+      _reconnect(spare);
+      _seen.remove(spare);
+    }
+    _connecting.add(id);
     Nearby()
         .acceptConnection(
           id,

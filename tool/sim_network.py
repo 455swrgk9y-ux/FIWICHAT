@@ -550,6 +550,48 @@ def s_foule(net):
           f'en {t + r["ms"] / 1000:.1f} s' if t is not None else '')
 
 
+def s_grande_foule(net):
+    """30 vrais téléphones sur un routeur : tout le monde se trouve, le salon
+    marche, et un message passe vite même pendant l'envoi d'une photo."""
+    br = net.router('br0')
+    n = int(os.environ.get('FOULE_N', '30'))
+    names = [f'P{i:02d}' for i in range(n)]
+    ps = [net.phone(x) for x in names]
+    for i, p in enumerate(ps):
+        p.plug(br, f'10.10.0.{10 + i}')
+        p.start()
+        time.sleep(0.2)  # les gens arrivent un par un
+    t = wait_until(knows_all(ps), 120, 1)
+    check('grande foule', f'{n} téléphones sur le même routeur se trouvent',
+          t is not None, f'en {t:.1f} s' if t else '')
+    sent = []
+    for k in range(3):
+        for p in ps:
+            txt = f'{p.name} dit {k}'
+            p.send('tous', txt)
+            sent.append(txt)
+    t = wait_until(lambda: all(sorted(p.texts()) == sorted(sent) for p in ps), 90, 1)
+    check('grande foule', f'{len(sent)} messages envoyés en même temps : tous reçus par tous',
+          t is not None, f'en {t:.1f} s' if t else str([len(p.texts()) for p in ps]))
+    # Une photo de 2 Mo part ; pendant ce temps, quelqu'un écrit.
+    res = {}
+    th = threading.Thread(target=lambda: res.update(
+        ps[0].cmd({'cmd': 'photo', 'to': 'tous', 'size': 2_000_000, 'seed': 9}, 180)))
+    th.start()
+    time.sleep(1.0)
+    ps[1].send('tous', 'message pendant la photo')
+    # (ps[0] ne répond qu'une fois sa photo partie : on regarde les autres.)
+    t = wait_until(lambda: all('message pendant la photo' in p.texts() for p in ps[2:]), 30, 0.2)
+    check('grande foule', 'un message passe en quelques secondes pendant une photo',
+          t is not None and t < 8, f'en {t:.1f} s' if t is not None else '')
+    th.join()
+    t = wait_until(lambda: all(any(m.get('sha') == res.get('sha')
+                                   for m in p.state()['convos']['tous'])
+                               for p in ps[1:]), 240, 2)
+    check('grande foule', f'photo de 2 Mo reçue entière par les {n - 1} autres',
+          t is not None, f'en {t:.1f} s' if t is not None else '')
+
+
 def s_routeur_lent(net):
     br = net.router('br0')
     ps = [net.phone(n) for n in ['Ana', 'Ben', 'Chloe']]
@@ -615,6 +657,7 @@ SCENARIOS = {
     'instable': s_signal_instable,
     'foule': s_foule,
     'lent': s_routeur_lent,
+    'grandefoule': s_grande_foule,
     'panne': s_routeur_redemarre,
 }
 
