@@ -645,6 +645,7 @@ class Plan:
     geo_tries: int = 2  # essais du privé au loin (2 = tour 1 ; 3 = avec l'essai à 10 min)
     dtn: bool = False  # poche des quartiers coupés (6 h)
     dm_priority: bool = False  # privés d'abord dans la file de chaque liaison
+    skip_open: bool = False  # relais hors de la zone : n'essaient pas d'ouvrir
     grp_every: float = 1200.0
     dm_every: float = 600.0
 
@@ -720,6 +721,7 @@ def load2(net: Net, plan: Plan, k=150, seed=5):
     recv = np.zeros(n)
     bt = np.zeros(n)
     bt_dm = np.zeros(n)
+    cpu_ms = np.zeros(n)  # calcul (ms par seconde) : batterie
     rbytes = defaultdict(float)
     edge = defaultdict(float)
     edge_dm = defaultdict(float)
@@ -738,9 +740,17 @@ def load2(net: Net, plan: Plan, k=150, seed=5):
             else:
                 ttl, inside = t if isinstance(t, tuple) else (t, None)
                 f = flood(net, int(s), ttl=ttl, rng=rng, inside=inside)
+            target = t[1] if isinstance(t, tuple) and t[0] == "compass" else None
+            tz = zone_id(net.pos[target, :2]) if target is not None else None
             for v in f.hop:
                 if v != s:
                     recv[v] += f_scale
+                    if not dm:
+                        cpu_ms[v] += f_scale * CPU_MS
+                    elif tz is not None and plan.skip_open and zone_id(net.pos[v, :2]) != tz:
+                        cpu_ms[v] += f_scale * DM_PASS_MS  # relayé sans l'ouvrir
+                    else:
+                        cpu_ms[v] += f_scale * DM_OPEN_MS
             for a, b in f.sends:
                 if net.kind.get((a, b)) == "bt":
                     bt[a] += f_scale * size
@@ -778,7 +788,7 @@ def load2(net: Net, plan: Plan, k=150, seed=5):
     wifi = np.array([rload.get(router[i], 0.0) for i in range(n)])
     return {"cpu": cpu, "radio": radio, "wifi": wifi, "unique_rate": recv,
             "edge_rate": dict(edge), "rho": np.maximum(np.maximum(cpu, radio), wifi),
-            "radio_dm": bt_dm / BT_BPS, "edge_dm": dict(edge_dm)}
+            "radio_dm": bt_dm / BT_BPS, "edge_dm": dict(edge_dm), "cpu_ms": cpu_ms}
 
 
 def hop_ms2(cpu_v, radio_u, kind):
@@ -879,6 +889,8 @@ def salon2(net, L, plan, samples=120, seed=11):
 GEO_CELL = 100.0
 GEO_MARGIN = 150.0
 GEO_HOPS = 200
+DM_OPEN_MS = 8.0  # essayer 5 clés (mesuré 0,8 ms par clé ici, x2 sur un téléphone)
+DM_PASS_MS = 0.5  # lire et faire suivre sans ouvrir
 DTN_Q = 0.01  # chance qu'un porteur proche du bord rejoigne l'autre groupe en 6 h (prudent)
 
 

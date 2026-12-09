@@ -455,8 +455,15 @@ class LanTransport {
     if (_udp == null) _bindUdp();
     // Aussi directement à chaque voisin déjà connu : ainsi on reste reliés même
     // si le routeur bloque les signaux « à tout le monde ».
-    final known = mesh.links.values.whereType<LanLink>().map((l) => l.address);
+    // Seulement ceux qu'on n'a pas entendus depuis 2 signaux : quand le
+    // routeur laisse passer les signaux « à tout le monde », c'est inutile
+    // (avec 100 téléphones sur une box : 3 000 paquets par seconde en moins).
     final now0 = DateTime.now();
+    final quiet = beatEvery * 2;
+    final known = mesh.links.values
+        .whereType<LanLink>()
+        .where((l) => now0.difference(l.lastSeen) >= quiet)
+        .map((l) => l.address);
     hints.removeWhere((ip, until) => until.isBefore(now0));
     _sendBeacon({
       ..._targets,

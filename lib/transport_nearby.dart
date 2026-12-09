@@ -23,6 +23,7 @@ import 'package:permission_handler/permission_handler.dart';
 
 import 'link_queue.dart';
 import 'mesh.dart';
+import 'scan_duty.dart';
 
 const _serviceId = 'com.fiwichat.mesh';
 const _prefix = 'fw:';
@@ -133,6 +134,7 @@ class NearbyTransport {
   /// hasard entre 45 et 75 s : deux voisins ne lâchent pas en même temps).
   void _trim(DateTime now) {
     if (now.isBefore(_nextTrim)) return;
+    _trimmed.removeWhere((_, t) => now.difference(t) >= kTrimRest);
     _nextTrim = now.add(Duration(seconds: 45 + Random().nextInt(31)));
     final key = mesh.trimCandidate();
     if (key == null || !key.startsWith('nb:')) return;
@@ -227,9 +229,19 @@ class NearbyTransport {
     } catch (e) {
       error = 'annonce : ${_short(e)}';
     }
+    if (await _startDiscovery()) ok++;
+    running = ok > 0;
+    _timer ??= Timer.periodic(const Duration(seconds: 4), (_) => _retry());
+  }
+
+  /// Recherche par moments quand on a assez de voisins (batterie).
+  final ScanDuty scan = ScanDuty();
+
+  Future<bool> _startDiscovery() async {
+    scan.discovering = true;
     try {
       await Nearby().startDiscovery(
-        name,
+        nearbyName(token),
         Strategy.P2P_CLUSTER,
         serviceId: _serviceId,
         onEndpointFound: (id, theirName, serviceId) {
@@ -241,15 +253,35 @@ class NearbyTransport {
           }
         },
         onEndpointLost: (id) {
-          if (id != null) _seen.remove(id);
+          if (id == null) return;
+          _seen.remove(id);
+          // Parti pour de bon : on oublie aussi son nom (en marchant toute une
+          // journée en ville, on croise des milliers de téléphones).
+          if (!_connected.contains(id) && !_connecting.contains(id)) {
+            _names.remove(id);
+          }
         },
       );
-      ok++;
+      return true;
     } catch (e) {
       error = 'recherche : ${_short(e)}';
+      return false;
     }
-    running = ok > 0;
-    _timer ??= Timer.periodic(const Duration(seconds: 4), (_) => _retry());
+  }
+
+  void _scanDuty(DateTime now) {
+    // Toutes les liaisons comptent (Bluetooth et Wi-Fi) : sur une box partagée,
+    // les téléphones cherchent chacun à un moment différent, et à plusieurs ils
+    // couvrent presque tout le temps.
+    final links = mesh.links.values.where((l) => l.kind != 'invite').length;
+    switch (scan.decide(now, links)) {
+      case ScanAction.start:
+        _startDiscovery();
+      case ScanAction.stop:
+        Nearby().stopDiscovery().catchError((_) {});
+      case ScanAction.none:
+        break;
+    }
   }
 
   static String _short(Object e) {
@@ -265,6 +297,7 @@ class NearbyTransport {
       if (last != null && now.difference(last) > kSilent) _reconnect(id);
     }
     _trim(now);
+    if (running) _scanDuty(now);
     for (final e in _seen.entries.toList()) {
       final id = e.key, s = e.value;
       if (_connected.contains(id) || _connecting.contains(id)) continue;

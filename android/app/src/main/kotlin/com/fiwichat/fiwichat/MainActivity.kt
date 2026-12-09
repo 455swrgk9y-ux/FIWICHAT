@@ -232,6 +232,11 @@ class MainActivity : FlutterActivity() {
                             result.success(false)
                         }
                     }
+                    "wifiPowerSave" -> {
+                        wantPowerSave = call.argument<Boolean>("on") == true
+                        applyPowerSave()
+                        result.success(true)
+                    }
                     "stopGuestHotspot" -> {
                         stopGuestHotspot()
                         result.success(true)
@@ -434,6 +439,7 @@ class MainActivity : FlutterActivity() {
                     // Le Wi-Fi FIWICHAT invité passe par une autre carte : on ne force plus le routeur.
                     guestOpen = true
                     updateBinding()
+                    applyPowerSave()
                     result.success(
                         mapOf("ssid" to ssid, "password" to password, "ip" to GROUP_OWNER_IP)
                     )
@@ -523,9 +529,27 @@ class MainActivity : FlutterActivity() {
         return null
     }
 
+    private var wantPowerSave = false
+
+    /** Wi-Fi en veille entre deux paquets : seulement en arrière-plan, et jamais
+     *  quand des invités sont reliés au réseau FIWICHAT de ce téléphone. */
+    private fun applyPowerSave() {
+        val save = wantPowerSave && !guestOpen
+        if (save == KeepAliveService.powerSave) return
+        try {
+            startService(
+                Intent(this, KeepAliveService::class.java)
+                    .putExtra(KeepAliveService.EXTRA_POWER_SAVE, save)
+            )
+        } catch (e: Exception) {
+            // Service pas lancé (autorisations) : rien à régler.
+        }
+    }
+
     private fun stopGuestHotspot() {
         guestOpen = false
         updateBinding()
+        applyPowerSave()
         val p2p = ensureP2p() ?: return
         p2p.first.removeGroup(p2p.second, null)
     }

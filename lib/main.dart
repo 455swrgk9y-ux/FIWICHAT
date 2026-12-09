@@ -113,6 +113,8 @@ class AppServices {
   int _radioTick = 0;
 
   Timer? _saveTimer;
+  DateTime _lastSave = DateTime.fromMillisecondsSinceEpoch(0);
+  void Function()? _saveNow;
 
   Future<void> start() async {
     try {
@@ -132,12 +134,22 @@ class AppServices {
     } catch (_) {
       mesh.attachMedia(Directory('${Directory.systemTemp.path}/media'));
     }
-    mesh.changes.listen((_) {
+    _saveNow = () {
       _saveTimer?.cancel();
-      _saveTimer = Timer(const Duration(seconds: 2), () {
-        final st = mesh.exportState();
-        v != null ? v.writeState(st) : prefs.setString('state', st);
-      });
+      _saveTimer = null;
+      _lastSave = DateTime.now();
+      final st = mesh.exportState();
+      v != null ? v.writeState(st) : prefs.setString('state', st);
+    };
+    // Sauvegarde au plus 2 s après un changement, et au plus une fois toutes
+    // les 10 s (en ville, il y a un changement chaque seconde : avant, le
+    // minuteur repartait à zéro sans fin et rien n'était jamais sauvé).
+    mesh.changes.listen((_) {
+      if (_saveTimer != null) return;
+      final since = DateTime.now().difference(_lastSave);
+      var wait = const Duration(seconds: 10) - since;
+      if (wait < const Duration(seconds: 2)) wait = const Duration(seconds: 2);
+      _saveTimer = Timer(wait, () => _saveNow?.call());
     });
     mesh.start();
     await updater.start();
@@ -174,8 +186,12 @@ class AppServices {
 
   /// Arrière-plan : annonces et signaux Wi-Fi moins fréquents, radios non surveillées.
   void setBackground(bool bg) {
+    // L'appli quitte l'écran : on sauve tout de suite (Android peut la fermer).
+    if (bg && _saveTimer != null) _saveNow?.call();
     mesh.setBackground(bg);
     lan.setBackground(bg);
+    // Wi-Fi en veille entre deux paquets quand l'appli n'est pas à l'écran.
+    _wifiChannel.invokeMethod('wifiPowerSave', {'on': bg}).catchError((_) {});
     _radioTimer?.cancel();
     if (!bg) {
       _watchRadios();
@@ -1648,9 +1664,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                   ),
                                 const SizedBox(height: 2),
                                 Text(
-                                  m.failed
-                                      ? '$time · personne à portée'
-                                      : (m.delivered ? '$time · ✓ reçu' : time),
+                                  _status(m, time, widget.convo),
                                   style: TextStyle(
                                     fontSize: 11,
                                     color: m.failed
@@ -2624,4 +2638,17 @@ class _ManualConnectDialogState extends State<ManualConnectDialog> {
       ],
     );
   }
+}
+
+/// Ce qui est écrit sous un message : envoyé, reçu, ou en attente (il
+/// partira tout seul dès qu'un chemin apparaît).
+String _status(ChatMessage m, String time, String convo) {
+  if (m.failed) return '$time · personne à portée, il partira tout seul';
+  if (m.delivered) return '$time · ✓ reçu';
+  if (m.mine &&
+      convo != kGroupId &&
+      DateTime.now().difference(m.time) > const Duration(minutes: 2)) {
+    return '$time · ⏳ en attente d\'un chemin, il partira tout seul';
+  }
+  return time;
 }
