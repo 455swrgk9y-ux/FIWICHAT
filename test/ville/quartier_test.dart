@@ -51,7 +51,7 @@ void main() {
     var dropped = 0;
     for (final x in net.nodes.values) { dropped += x.dropped; }
     print('APPLI ${jsonEncode({'dart': out, 'dropped': dropped, 'secs': sw.elapsed.inSeconds})}');
-    File('${path}.dart.json').writeAsStringSync(jsonEncode({'dart': out, 'dropped': dropped}));
+    File('$path.dart.json').writeAsStringSync(jsonEncode({'dart': out, 'dropped': dropped}));
     net.stop();
   }, skip: path == null ? 'QUARTIER non défini' : null);
 }
