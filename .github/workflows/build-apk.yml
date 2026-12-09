@@ -21,7 +21,7 @@ jobs:
         with:
           channel: stable
           flutter-version: 3.50.1
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
       - run: flutter analyze --no-fatal-infos
       - run: flutter test
       # La clé permanente vient du secret FIWICHAT_KEYSTORE (jamais dans le dépôt).
@@ -42,7 +42,12 @@ jobs:
       - run: flutter build apk --release --build-number=${{ github.run_number }} --build-name=1.0.${{ github.run_number }}
       - run: |
           cp build/app/outputs/flutter-apk/app-release.apk fiwichat.apk
-          echo '{"build": ${{ github.run_number }}, "name": "1.0.${{ github.run_number }}"}' > version.json
+          # Empreinte SHA-256 : l'appli vérifie que la mise à jour téléchargée
+          # est exactement ce fichier.
+          SHA=$(sha256sum fiwichat.apk | cut -d' ' -f1)
+          echo "$SHA  fiwichat.apk" > SHA256SUMS.txt
+          echo "{\"build\": ${{ github.run_number }}, \"name\": \"1.0.${{ github.run_number }}\", \"sha256\": \"$SHA\"}" > version.json
+          cat version.json
           rm -f android/app/fiwichat.p12
       - uses: actions/upload-artifact@v4
         with:
@@ -59,6 +64,7 @@ jobs:
           files: |
             fiwichat.apk
             version.json
+            SHA256SUMS.txt
           make_latest: true
       - name: Vérifier la clé
         if: steps.key.outputs.haskey != 'true'

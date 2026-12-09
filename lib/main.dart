@@ -16,6 +16,7 @@ import 'mesh.dart';
 import 'radios.dart';
 import 'settings.dart';
 import 'vault.dart';
+import 'rooms.dart';
 import 'safety.dart';
 import 'updates.dart';
 import 'voice.dart';
@@ -361,7 +362,11 @@ class _StartScreenState extends State<StartScreen> {
     Identity? id;
     try {
       final sk = await _vault.readSecret();
-      if (sk != null) id = Identity.fromBase64(sk);
+      if (sk != null) {
+        id = Identity.fromBase64(sk);
+        // Ancienne identité : on enregistre sa nouvelle clé post-quantique.
+        if (!sk.contains('|pq:')) await _vault.writeSecret(id.secretBase64);
+      }
     } catch (_) {}
     if (id == null) {
       // Première fois (ou clé illisible) : nouvelle identité, historique vide.
@@ -603,6 +608,43 @@ class HomeScreen extends StatelessWidget {
                     : '$n personne${n > 1 ? 's' : ''} connectée${n > 1 ? 's' : ''}',
                 convo: kGroupId,
                 active: true,
+              ),
+              for (final r in mesh.rooms.values)
+                _tile(
+                  context,
+                  avatar: const Icon(Icons.lock),
+                  title: '🔐 ${r.name}',
+                  subtitle: 'Salon secret : seuls ceux qui ont le mot de passe lisent',
+                  convo: r.convo,
+                  active: true,
+                ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    key: const Key('secret-room'),
+                    icon: const Icon(Icons.lock_outline),
+                    label: const Text('Créer ou rejoindre un salon secret'),
+                    onPressed: () async {
+                      final r = await showDialog<SecretRoom>(
+                        context: context,
+                        builder: (_) => const SecretRoomDialog(),
+                      );
+                      if (r == null || !context.mounted) return;
+                      mesh.joinRoom(r);
+                      Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => ChatScreen(
+                            mesh: mesh,
+                            convo: r.convo,
+                            title: '🔐 ${r.name}',
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
               ),
               const Divider(),
               if (online.isEmpty)
@@ -1544,9 +1586,11 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final isGroup = widget.convo == kGroupId;
+    final room = widget.mesh.roomOf(widget.convo);
+    final isGroup = widget.convo == kGroupId || room != null;
     final scheme = Theme.of(context).colorScheme;
     final person = isGroup ? null : widget.mesh.people[widget.convo];
+    final pq = person?.pqKey != null;
     return Scaffold(
       appBar: AppBar(
         title: Row(
@@ -1579,12 +1623,21 @@ class _ChatScreenState extends State<ChatScreen> {
             key: const Key('chat-menu'),
             onSelected: (v) {
               if (v == 'clear') _clearAll();
+              if (v == 'leave' && room != null) {
+                widget.mesh.leaveRoom(room.id);
+                Navigator.of(context).pop();
+              }
             },
-            itemBuilder: (_) => const [
-              PopupMenuItem(
+            itemBuilder: (_) => [
+              const PopupMenuItem(
                 value: 'clear',
                 child: Text('Vider la conversation'),
               ),
+              if (room != null)
+                const PopupMenuItem(
+                  value: 'leave',
+                  child: Text('Quitter le salon secret'),
+                ),
             ],
           ),
         ],
@@ -1611,8 +1664,15 @@ class _ChatScreenState extends State<ChatScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
               color: scheme.surfaceContainerHigh,
               child: Text(
-                isGroup
+                room != null
+                    ? '🔐 Salon secret : chiffré avec le mot de passe. Seuls ceux '
+                          'qui le connaissent lisent. Les relais ne voient même pas '
+                          'que c\'est un salon.'
+                    : isGroup
                     ? 'Tout le monde voit les messages de ce salon.'
+                    : pq
+                    ? '🔒🔒 Privé, double verrou (dont un résistant aux ordinateurs '
+                          'quantiques) : seul(e) ${widget.title} peut lire.'
                     : '🔒 Privé et chiffré : seul(e) ${widget.title} peut lire. '
                           'Les téléphones qui relaient ne voient rien.',
                 style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
@@ -1711,15 +1771,16 @@ class _ChatScreenState extends State<ChatScreen> {
                 padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
                 child: Row(
                   children: [
-                    IconButton(
-                      key: const Key('attach'),
-                      onPressed: _pickMedia,
-                      tooltip: 'Envoyer une photo ou une vidéo',
-                      icon: const Icon(
-                        Icons.add_photo_alternate_outlined,
-                        size: 28,
+                    if (room == null)
+                      IconButton(
+                        key: const Key('attach'),
+                        onPressed: _pickMedia,
+                        tooltip: 'Envoyer une photo ou une vidéo',
+                        icon: const Icon(
+                          Icons.add_photo_alternate_outlined,
+                          size: 28,
+                        ),
                       ),
-                    ),
                     Expanded(
                       child: TextField(
                         controller: _text,
@@ -1741,12 +1802,13 @@ class _ChatScreenState extends State<ChatScreen> {
                         onSubmitted: (_) => _send(),
                       ),
                     ),
-                    IconButton(
-                      key: const Key('mic'),
-                      onPressed: _startVoice,
-                      tooltip: 'Message vocal',
-                      icon: const Icon(Icons.mic_none, size: 28),
-                    ),
+                    if (room == null)
+                      IconButton(
+                        key: const Key('mic'),
+                        onPressed: _startVoice,
+                        tooltip: 'Message vocal',
+                        icon: const Icon(Icons.mic_none, size: 28),
+                      ),
                     IconButton.filled(
                       onPressed: _send,
                       icon: const Icon(Icons.send),
@@ -2669,8 +2731,116 @@ String _status(ChatMessage m, String time, String convo) {
   if (m.delivered) return '$time · ✓ reçu';
   if (m.mine &&
       convo != kGroupId &&
+      !convo.startsWith(kRoomPrefix) &&
       DateTime.now().difference(m.time) > const Duration(minutes: 2)) {
     return '$time · ⏳ en attente d\'un chemin, il partira tout seul';
   }
   return time;
+}
+
+/// Créer ou rejoindre un salon secret : un nom et un mot de passe.
+class SecretRoomDialog extends StatefulWidget {
+  const SecretRoomDialog({super.key, this.rounds = kRoomRounds});
+  final int rounds;
+  @override
+  State<SecretRoomDialog> createState() => _SecretRoomDialogState();
+}
+
+class _SecretRoomDialogState extends State<SecretRoomDialog> {
+  final _name = TextEditingController(), _pass = TextEditingController();
+  bool _busy = false, _show = false;
+  String? _error;
+
+  Future<void> _go() async {
+    final name = cleanName(_name.text);
+    final pass = _pass.text;
+    if (name.isEmpty)
+      return setState(() => _error = 'Choisis un nom de salon.');
+    if (pass.length < kRoomMinPassword) {
+      return setState(
+        () => _error =
+            'Mot de passe trop court : $kRoomMinPassword caractères minimum. '
+            'Une petite phrase, c\'est encore mieux.',
+      );
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final r = await deriveRoom(name, pass, rounds: widget.rounds);
+    if (mounted) Navigator.of(context).pop(r);
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('🔐 Salon secret'),
+    content: SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Même nom + même mot de passe = même salon. Donne-les en face à '
+            'face aux personnes invitées. Sans le mot de passe, personne ne '
+            'peut lire, même pas les téléphones qui relaient.',
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const Key('room-name'),
+            controller: _name,
+            enabled: !_busy,
+            decoration: const InputDecoration(labelText: 'Nom du salon'),
+          ),
+          TextField(
+            key: const Key('room-pass'),
+            controller: _pass,
+            enabled: !_busy,
+            obscureText: !_show,
+            decoration: InputDecoration(
+              labelText: 'Mot de passe',
+              suffixIcon: IconButton(
+                icon: Icon(_show ? Icons.visibility_off : Icons.visibility),
+                onPressed: () => setState(() => _show = !_show),
+              ),
+            ),
+            onSubmitted: (_) => _go(),
+          ),
+          if (_error != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                _error!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
+          if (_busy)
+            const Padding(
+              padding: EdgeInsets.only(top: 12),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  SizedBox(width: 10),
+                  Text('Fabrication de la clé…'),
+                ],
+              ),
+            ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: _busy ? null : () => Navigator.pop(context),
+        child: const Text('Annuler'),
+      ),
+      FilledButton(
+        key: const Key('room-go'),
+        onPressed: _busy ? null : _go,
+        child: const Text('Entrer'),
+      ),
+    ],
+  );
 }

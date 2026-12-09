@@ -223,4 +223,14 @@ class Vault {
   }
 
   int get pinFails => prefs.getInt('pinFails') ?? 0;
+
+  /// Effacement d'urgence : identité, messages, réglages et clé du coffre.
+  /// Sans la clé, même une copie du téléphone ne peut plus rien lire.
+  Future<void> wipe() async {
+    await prefs.clear();
+    try {
+      await secure.deleteAll();
+    } catch (_) {}
+    _key = null;
+  }
 }

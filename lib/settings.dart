@@ -1,5 +1,6 @@
 // FIWICHAT - réglages, présentation, et verrouillage par code PIN.
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -517,6 +518,36 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
+  Future<void> _confirmWipe() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Tout effacer ?'),
+        content: const Text(
+          'Ton identité, tes messages, tes photos et tes salons secrets seront '
+          'effacés de ce téléphone pour toujours. Impossible de revenir en '
+          'arrière. Tes contacts verront une nouvelle personne si tu reviens.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('Annuler'),
+          ),
+          FilledButton(
+            key: const Key('wipe-confirm'),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(c).colorScheme.error,
+            ),
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('Tout effacer'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await wipeEverything();
+  }
+
   void _toast(String s) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(s)));
 
@@ -594,6 +625,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 AppConfig.locked.value = true;
               },
             ),
+          ListTile(
+            key: const Key('wipe-all'),
+            leading: Icon(Icons.delete_forever, color: scheme.error),
+            title: Text(
+              'Tout effacer (urgence)',
+              style: TextStyle(color: scheme.error),
+            ),
+            subtitle: const Text(
+              'Efface ton identité, tous tes messages, photos et salons de ce '
+              'téléphone, pour toujours. FIWICHAT se ferme.',
+            ),
+            onTap: _confirmWipe,
+          ),
           const Divider(height: 32),
           const _Header('Portée'),
           ListTile(
@@ -674,4 +718,16 @@ class _Shield extends StatelessWidget {
     title: Text(title),
     subtitle: Text(text),
   );
+}
+
+/// Effacement d'urgence : photos, puis coffre-fort, puis fermeture immédiate
+/// (rien ne peut être réécrit après).
+Future<void> wipeEverything({bool quit = true}) async {
+  try {
+    final dir = await const MethodChannel('fiwichat/wifi')
+        .invokeMethod<String>('mediaDir');
+    if (dir != null) await Directory(dir).delete(recursive: true);
+  } catch (_) {}
+  await AppConfig.vault?.wipe();
+  if (quit) exit(0);
 }
