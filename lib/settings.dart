@@ -2,6 +2,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'vault.dart';
@@ -19,7 +20,19 @@ class AppConfig {
   static final locked = ValueNotifier<bool>(false);
 
   /// Vrai si un code PIN est choisi (les notifications cachent alors le texte).
-  static bool pinSet = false;
+  static bool get pinSet => _pinSet;
+  static set pinSet(bool v) {
+    _pinSet = v;
+    // Avec un code PIN : pas de capture d'écran, et l'aperçu dans la liste
+    // des applis récentes reste caché.
+    try {
+      const MethodChannel('fiwichat/wifi')
+          .invokeMethod('secureScreen', {'on': v})
+          .catchError((_) => null);
+    } catch (_) {}
+  }
+
+  static bool _pinSet = false;
 
   static Vault? vault;
   static SharedPreferences? prefs;

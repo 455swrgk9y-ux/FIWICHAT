@@ -16,6 +16,9 @@ import 'package:flutter/services.dart';
 
 const _channel = MethodChannel('fiwichat/wifi');
 
+/// Taille max d'une mise à jour (l'appli fait environ 60 Mo).
+const int kMaxApkBytes = 250 * 1024 * 1024;
+
 const kReleaseBase =
     'https://github.com/455swrgk9y-ux/FIWICHAT/releases/latest/download';
 
@@ -75,6 +78,9 @@ class Updater {
 
   /// Un téléphone sur le même Wi-Fi annonce sa version.
   void notePeer(InternetAddress ip, int build) {
+    // Un numéro absurde (des milliers de versions d'avance) est un mensonge.
+    final mine = myBuild;
+    if (mine != null && build > mine + 5000) return;
     final host = ip.type == InternetAddressType.IPv6
         ? '[${ip.address}]'
         : ip.address;
@@ -131,16 +137,26 @@ class Updater {
       final res = await req.close();
       if (res.statusCode != 200) return null;
       final total = res.contentLength;
+      if (total > kMaxApkBytes) return null;
       var got = 0;
       final sink = f.openWrite();
-      await for (final chunk in res) {
-        sink.add(chunk);
-        got += chunk.length;
-        if (total > 0) progress.value = got / total;
+      try {
+        await for (final chunk in res) {
+          got += chunk.length;
+          // Fichier anormalement gros : on arrête (sinon un faux voisin
+          // pourrait remplir la mémoire du téléphone).
+          if (got > kMaxApkBytes) throw const FormatException('trop gros');
+          sink.add(chunk);
+          if (total > 0) progress.value = got / total;
+        }
+      } finally {
+        await sink.close();
       }
-      await sink.close();
       return got > 0 ? f : null;
     } catch (_) {
+      try {
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
       return null;
     } finally {
       progress.value = null;
@@ -181,7 +197,13 @@ class Updater {
         offer.value = null;
         return 'Tu as déjà la dernière version.';
       default:
-        // Dernier recours : le navigateur télécharge, puis on ouvre le fichier.
+        // Venu d'un téléphone d'à côté : jamais par le navigateur (Android
+        // n'y vérifierait pas que le fichier vient bien de FIWICHAT).
+        if (o.fromPhone) {
+          offer.value = null;
+          return 'Installation impossible. Réessaie plus tard.';
+        }
+        // Venu du site officiel (internet) : le navigateur télécharge.
         await openUrl(o.apkUrl);
         return null;
     }
