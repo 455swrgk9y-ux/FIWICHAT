@@ -59,6 +59,19 @@ const Duration kNbFresh = Duration(seconds: 150);
 /// souvent (22 s au lieu de 15 s) : moins de bruit quand il y a foule.
 const int kCrowd = 30;
 
+/// Annonces de quartier (simulation d'une ville entière, tool/ville) : quand
+/// il y a foule, mon annonce habituelle ne va qu'à 4 relais (mes voisins
+/// proches savent que je suis là). Toutes les 5 min, une annonce va jusqu'au
+/// bout (16 relais) pour que le reste du quartier connaisse ma clé et puisse
+/// m'écrire. Sans ça, une ville où tout le monde est en ligne noie chaque
+/// téléphone sous des centaines d'annonces par seconde.
+const int kNearHops = 4;
+const Duration kFarEvery = Duration(minutes: 5);
+
+/// Quelqu'un de loin (annonce venue de plus de 4 relais) reste « en ligne »
+/// 6 min : son annonce lointaine ne revient que toutes les 5 min.
+const Duration kOnlineFar = Duration(minutes: 6);
+
 /// Une liaison vers un voisin (Wi-Fi local, Nearby, ou invité dans le navigateur).
 abstract class Link {
   String get key;
@@ -75,7 +88,12 @@ class Person {
   bool verified = false; // codes comparés en face à face
   bool guest = false;
   DateTime lastSeen = DateTime.now();
-  bool get online => DateTime.now().difference(lastSeen) < kOnline;
+
+  /// Nombre de relais de sa dernière annonce (loin : plus de [kNearHops]).
+  int hops = 0;
+  bool get online =>
+      DateTime.now().difference(lastSeen) <
+      (hops >= kNearHops ? kOnlineFar : kOnline);
   String get tag => shortTag(id);
 }
 
@@ -186,6 +204,10 @@ class MeshNode {
   bool _background = false;
   int _ticks = 0;
 
+  /// Seuil de foule pour les annonces de quartier (modifiable pour les tests).
+  int crowd = kCrowd;
+  DateTime? _lastFarAnn;
+
   void start() {
     rotateKeyIfNeeded();
     _announce();
@@ -205,7 +227,12 @@ class MeshNode {
     final every = announceEvery;
     _timer = Timer.periodic(every, (_) {
       rotateKeyIfNeeded();
-      _announce();
+      final now = DateTime.now();
+      final far =
+          onlineCount <= crowd ||
+          _lastFarAnn == null ||
+          now.difference(_lastFarAnn!) >= kFarEvery;
+      _announce(far: far);
       _sendNb(full: _ticks % 4 == 3);
       // Foule qui arrive ou qui part : on adapte le rythme.
       if (announceEvery != every) _startTimer();
@@ -439,7 +466,8 @@ class MeshNode {
     for (final e in _lastAnnounce.entries) {
       final (f, at) = e.value;
       // Seulement les gens encore là (vus récemment).
-      if (now.difference(at) >= kOnline) continue;
+      final far = (people[e.key]?.hops ?? 0) >= kNearHops;
+      if (now.difference(at) >= (far ? kOnlineFar : kOnline)) continue;
       if (e.key == peer || theirs.contains(_nbId(e.key))) continue;
       // Jamais avec 'h' à 0 : le voisin croirait que c'est cette personne
       // qui est au bout de la liaison (et choisirait mal ses chemins).
@@ -927,7 +955,10 @@ class MeshNode {
     if (p['t'] == 'dm') _carryFrame(id, frame);
     if (p['t'] == 'ann' && hops == 0) _notePeer(fromLink, p['src'] as String);
     // 'r' : annonce redonnée à un seul nouveau voisin, pas à relayer.
-    if (hops + 1 < kMaxHops && p['r'] != 1) {
+    // 'hm' : nombre de relais max voulu par l'expéditeur (annonce de quartier).
+    final hm = p['hm'];
+    final maxHops = hm is int && hm > 0 && hm < kMaxHops ? hm : kMaxHops;
+    if (hops + 1 < maxHops && p['r'] != 1) {
       p['h'] = hops + 1;
       _flood(jsonEncode(p), except: fromLink, prune: p['bf'] != 1);
     }
@@ -1108,6 +1139,7 @@ class MeshNode {
       ..name = name
       ..encId = x
       ..guest = p['guest'] == true
+      ..hops = (p['h'] as num?)?.toInt() ?? 0
       ..lastSeen = DateTime.now();
     // Une annonce « pour ce voisin seul » ('r') est gardée sans cette marque :
     // quand je la présente plus tard à d'autres, elle doit pouvoir continuer
@@ -1366,11 +1398,17 @@ class MeshNode {
 
   // ---------- Envoi ----------
 
-  void _announce() {
+  /// Pour les tests : s'annoncer tout de suite.
+  void announceNow({bool far = true}) => _announce(far: far);
+
+  /// [far] : faux pour une annonce de quartier (4 relais max, voir [kNearHops]).
+  void _announce({bool far = true}) {
+    if (far) _lastFarAnn = DateTime.now();
     final p = <String, dynamic>{
       't': 'ann',
       'id': _newId(),
       'h': 0,
+      if (!far) 'hm': kNearHops,
       'src': myId,
       'x': me.encId,
       'name': myName,
