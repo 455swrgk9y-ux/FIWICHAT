@@ -88,7 +88,7 @@ void main() {
     },
   );
 
-  test('message privé reçu avant la clé de l\'expéditeur : l\'accusé part quand même', () async {
+  test('message privé reçu avant la clé de l\'expéditeur : l\'accusé part tout de suite (clé de secours)', () async {
     final net = SimNet();
     for (final n in ['A', 'B']) {
       net.add(n);
@@ -101,11 +101,9 @@ void main() {
     net.nodes['A']!.send(net.id('B'), 'coucou');
     await net.settle();
     expect(net.texts('B', net.id('A')), ['coucou']);
+    // L'accusé part avec la clé de secours tirée de l'identité de A :
+    // pas besoin d'attendre sa prochaine annonce.
     final mine = net.nodes['A']!.conversations[net.id('B')]!.single;
-    expect(mine.delivered, isFalse);
-    // L'annonce suivante de A arrive : l'accusé part.
-    net.nodes['A']!.rename('A');
-    await net.settle();
     expect(mine.delivered, isTrue);
     net.stop();
   });
@@ -264,5 +262,72 @@ void main() {
     q.push('{"t":"grp","id":"m"}');
     expect(q.length, 6);
     expect(q.dropped, 5);
+  });
+
+  test('foule : un privé passe avant les annonces et n\'est jamais jeté pour elles', () async {
+    final written = <String>[];
+    final q = LinkQueue((frames) async => written.addAll(frames), maxHigh: 10);
+    for (var i = 0; i < 30; i++) {
+      q.push('{"t":"ann","id":"a$i"}');
+    }
+    q.push('{"t":"dm","id":"prive"}');
+    // La file d'annonces a débordé (20 jetées) mais le privé est resté.
+    expect(q.dropped, 20);
+    await q.pump();
+    expect(written.first, '{"t":"dm","id":"prive"}');
+    expect(written.length, 11);
+  });
+
+  test('foule : un voisin qui inonde d\'annonces ne fait pas refuser les privés', () async {
+    final net = SimNet();
+    for (final n in ['A', 'B']) {
+      net.add(n);
+    }
+    net.link('A', 'B');
+    await net.settle();
+    final b = net.nodes['B']!;
+    // A envoie sans arrêt des paquets inutiles (2000 par seconde) : la limite
+    // générale de B pour A reste vide.
+    var i = 0;
+    final spam = Timer.periodic(const Duration(milliseconds: 10), (_) {
+      for (var k = 0; k < 20; k++) {
+        b.receive('{"t":"grp","id":"spam${i++}","h":0}', 'wifi:A');
+      }
+    });
+    await Future.delayed(const Duration(milliseconds: 300));
+    net.nodes['A']!.send(net.id('B'), 'toujours là');
+    // Tout de suite, sans attendre un rattrapage (qui vient après 4 s).
+    await Future.delayed(const Duration(milliseconds: 600));
+    spam.cancel();
+    expect(net.texts('B', net.id('A')), ['toujours là']);
+    net.stop();
+  });
+
+  test('foule : au-delà de 4 liaisons Bluetooth, on lâche celle en double', () async {
+    final net = SimNet();
+    for (final n in ['A', 'B1', 'B2', 'B3', 'B4', 'B5']) {
+      net.add(n);
+    }
+    for (var i = 1; i <= 4; i++) {
+      net.link('A', 'B$i', kind: 'proche');
+    }
+    // B1 est aussi relié à B2 et B3 : la liaison A-B1 est en double.
+    net.link('B1', 'B2', kind: 'proche');
+    net.link('B1', 'B3', kind: 'proche');
+    await Future.delayed(const Duration(seconds: 2));
+    await net.settle();
+    final a = net.nodes['A']!;
+    expect(a.trimCandidate(), isNull); // 4 liaisons : rien à lâcher
+    net.link('A', 'B5', kind: 'proche');
+    await Future.delayed(const Duration(seconds: 2));
+    await net.settle();
+    expect(a.trimCandidate(), 'proche:B1');
+    // B4 et B5 n'ont que moi : jamais lâchés.
+    net.cut('B1', 'B2', kind: 'proche');
+    net.cut('B1', 'B3', kind: 'proche');
+    await Future.delayed(const Duration(seconds: 2));
+    await net.settle();
+    expect(a.trimCandidate(), isNull);
+    net.stop();
   });
 }

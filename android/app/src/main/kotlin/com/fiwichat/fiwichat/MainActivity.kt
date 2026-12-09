@@ -206,6 +206,7 @@ class MainActivity : FlutterActivity() {
                     "startGuestHotspot" -> startGuestHotspot(result)
                     "getApkPath" -> result.success(applicationInfo.sourceDir)
                     "radioStatus" -> result.success(radioStatus())
+                    "lastLocation" -> result.success(lastLocation())
                     "wifiInfo" -> result.success(wifiInfo())
                     "rememberWifi" -> result.success(
                         rememberWifi(call.argument<String>("ssid") ?: "", call.argument<String>("password") ?: "")
@@ -311,6 +312,32 @@ class MainActivity : FlutterActivity() {
         true
     } catch (e: Exception) {
         false
+    }
+
+    /**
+     * Dernière position connue (GPS, sans internet), pour la boussole des
+     * quartiers : [latitude, longitude], ou null. Demande aussi une position
+     * fraîche (Android 11+) qui servira au prochain appel.
+     */
+    @SuppressLint("MissingPermission")
+    private fun lastLocation(): List<Double>? {
+        val loc = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        var best: android.location.Location? = null
+        for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)) {
+            try {
+                val l = loc.getLastKnownLocation(p)
+                if (l != null && (best == null || l.time > best.time)) best = l
+            } catch (e: Exception) {
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                loc.getCurrentLocation(LocationManager.GPS_PROVIDER, null, mainExecutor) { }
+            } catch (e: Exception) {
+            }
+        }
+        val b = best ?: return null
+        return listOf(b.latitude, b.longitude)
     }
 
     /** Quelles radios ce téléphone possède, et lesquelles sont allumées. */

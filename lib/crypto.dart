@@ -11,6 +11,7 @@
 // destinataire, ni le texte. Format identique à tweetnacl-js (page invité).
 import 'dart:convert';
 
+import 'package:pinenacl/digests.dart';
 import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:pinenacl/x25519.dart';
 
@@ -72,8 +73,17 @@ class Identity {
     encSince: (now ?? DateTime.now()).millisecondsSinceEpoch,
   );
 
-  /// Toutes les clés qui peuvent ouvrir un message (actuelle d'abord).
-  List<PrivateKey> get allEncryption => [encryption, ...previous];
+  /// Toutes les clés qui peuvent ouvrir un message (actuelle d'abord, la
+  /// clé de secours permanente en dernier).
+  List<PrivateKey> get allEncryption => [encryption, ...previous, longTerm];
+
+  /// Clé de secours permanente, tirée de l'identité (comme libsodium
+  /// crypto_sign_ed25519_sk_to_curve25519). Quelqu'un qui n'a pas reçu ma
+  /// clé du jour (on ne s'est pas vus depuis plus de 3 jours, ou je suis
+  /// loin) peut quand même m'écrire avec mon seul code d'identité.
+  late final PrivateKey longTerm = PrivateKey(
+    Uint8List.fromList(Hash.sha512(signing.seed.asTypedList).sublist(0, 32)),
+  );
 
   String get secretBase64 =>
       '${[signing.seed.asTypedList, encryption.asTypedList, for (final k in previous) k.asTypedList].map(base64Encode).join('.')}|$encSince';
@@ -156,6 +166,8 @@ Map<String, String> sealPrivate({
   String? mid,
   String? ack,
   Map<String, dynamic>? media,
+  String? zone,
+  bool withKey = false,
 }) {
   final sig = me.sign(dmFields(me.id, recipientId, mid, text, ack, ts, media));
   final body = {
@@ -167,6 +179,12 @@ Map<String, String> sealPrivate({
     'ack': ack,
     'ts': ts,
     if (media != null) 'm': media,
+    // Ma zone (boussole des quartiers) : pour que la réponse sache où aller.
+    // Dans la boîte chiffrée, seul le destinataire la voit.
+    if (zone != null) 'z': zone,
+    // Ma clé de chiffrement : la personne loin, qui n'a jamais reçu mon
+    // annonce, peut quand même me répondre (accusé de réception).
+    if (withKey) 'x': me.encId,
     'sig': sig,
   };
   final ephemeral = PrivateKey.generate();
@@ -192,6 +210,8 @@ class OpenedPrivate {
     this.mid,
     this.ack, [
     this.media,
+    this.zone,
+    this.encKey,
   ]);
   final String fromId, fromName;
   final String? text, mid, ack;
@@ -199,6 +219,12 @@ class OpenedPrivate {
 
   /// Description d'une photo/vidéo jointe (non vérifiée ici), ou null.
   final Object? media;
+
+  /// Zone de l'expéditeur (boussole des quartiers), ou null.
+  final String? zone;
+
+  /// Clé de chiffrement de l'expéditeur (s'il l'a jointe), ou null.
+  final String? encKey;
 }
 
 /// Essaie d'ouvrir un message privé. Renvoie null s'il n'est pas pour moi,
@@ -241,7 +267,36 @@ OpenedPrivate? openPrivate(Identity me, String e, String c) {
       mid,
       ack,
       media,
+      b['z'] is String && (b['z'] as String).length <= 24 ? b['z'] as String : null,
+      b['x'] is String && (b['x'] as String).length <= 64 ? b['x'] as String : null,
     );
+  } catch (_) {
+    return null;
+  }
+}
+
+
+/// Clé de secours permanente (publique, base64) de l'identité [id] : la
+/// clé Ed25519 convertie en X25519 (u = (1 + y) / (1 - y) mod 2^255 - 19).
+String? longTermEncId(String id) {
+  try {
+    final b = base64Decode(id);
+    if (b.length != 32) return null;
+    final y0 = Uint8List.fromList(b)..[31] &= 0x7f;
+    var y = BigInt.zero;
+    for (var i = 31; i >= 0; i--) {
+      y = (y << 8) | BigInt.from(y0[i]);
+    }
+    final p = (BigInt.one << 255) - BigInt.from(19);
+    final den = (BigInt.one - y) % p;
+    if (den == BigInt.zero) return null;
+    var u = ((BigInt.one + y) * den.modPow(p - BigInt.two, p)) % p;
+    final out = Uint8List(32);
+    for (var i = 0; i < 32; i++) {
+      out[i] = (u & BigInt.from(0xff)).toInt();
+      u = u >> 8;
+    }
+    return base64Encode(out);
   } catch (_) {
     return null;
   }

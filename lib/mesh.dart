@@ -19,6 +19,7 @@ import 'dart:typed_data';
 
 import 'crypto.dart';
 import 'media.dart';
+import 'link_queue.dart' show isPrivateFrame;
 
 const String kGroupId = 'tous';
 
@@ -59,6 +60,58 @@ const Duration kNbFresh = Duration(seconds: 150);
 /// souvent (22 s au lieu de 15 s) : moins de bruit quand il y a foule.
 const int kCrowd = 30;
 
+/// Annonces de quartier (simulation d'une ville entière, tool/ville) : quand
+/// il y a foule, mon annonce habituelle ne va qu'à 4 relais (mes voisins
+/// proches savent que je suis là). Toutes les 5 min, une annonce va jusqu'au
+/// bout (16 relais) pour que le reste du quartier connaisse ma clé et puisse
+/// m'écrire. Sans ça, une ville où tout le monde est en ligne noie chaque
+/// téléphone sous des centaines d'annonces par seconde.
+const int kNearHops = 4;
+
+/// Au-delà de 4 liaisons Bluetooth, on lâche celles en double (foule).
+const int kTrimAbove = 4;
+
+/// Petit groupe coupé : moins de 150 téléphones et 3 quartiers au plus,
+/// après 10 min d'écoute.
+const kSmallGroup = 150;
+const kSmallGroupAfter = Duration(minutes: 10);
+const Duration kFarEvery = Duration(minutes: 5);
+
+/// Quelqu'un de loin (annonce venue de plus de 4 relais) reste « en ligne »
+/// 6 min : son annonce lointaine ne revient que toutes les 5 min.
+const Duration kOnlineFar = Duration(minutes: 6);
+
+/// Boussole des quartiers (pour joindre l'autre bout de la ville) : la ville
+/// est découpée en zones de 250 m (position du téléphone, arrondie ; sans
+/// position, on prend la zone de ses voisins). Chaque téléphone dit à ses
+/// voisins directs à combien de relais il est de chaque zone (paquet 'zv',
+/// jamais relayé). Un message privé pour quelqu'un de loin porte la zone du
+/// destinataire ('gz') : un téléphone ne le relaie que s'il est plus près de
+/// cette zone que celui qui le lui a donné. Le message suit les vrais chemins
+/// (ponts, rues) jusqu'à 200 relais, sans inonder toute la ville.
+const double kZoneMeters = 250;
+const int kGeoHops = 200;
+
+/// Au-delà de 12 relais (ou si la personne n'est plus vue), le privé prend
+/// la boussole.
+const int kGeoFar = 12;
+
+/// Pas d'accusé au bout d'une minute : 2e essai, chemin plus large.
+const Duration kGeoRetry = Duration(minutes: 1);
+
+/// Salon : il s'arrête quand il a touché environ 500 personnes (sinon, en
+/// pleine ville, des dizaines de messages par minute : illisible).
+const int kSalonTarget = 500;
+
+/// Zone de 250 m qui contient (lat, lon), ex. "1234:-56".
+String zoneOf(double lat, double lon) {
+  const mLat = 110540.0;
+  final mLon = 111320.0 * cos(lat * pi / 180);
+  final zy = (lat * mLat / kZoneMeters).floor();
+  final zx = (lon * mLon / kZoneMeters).floor();
+  return '$zx:$zy';
+}
+
 /// Une liaison vers un voisin (Wi-Fi local, Nearby, ou invité dans le navigateur).
 abstract class Link {
   String get key;
@@ -75,7 +128,16 @@ class Person {
   bool verified = false; // codes comparés en face à face
   bool guest = false;
   DateTime lastSeen = DateTime.now();
-  bool get online => DateTime.now().difference(lastSeen) < kOnline;
+
+  /// Nombre de relais de sa dernière annonce (loin : plus de [kNearHops]).
+  /// 99 tant qu'on n'a reçu aucune annonce (connu par un message, ou rechargé).
+  int hops = 99;
+
+  /// Sa zone (boussole des quartiers), si connue.
+  String? zone;
+  bool get online =>
+      DateTime.now().difference(lastSeen) <
+      (hops >= kNearHops ? kOnlineFar : kOnline);
   String get tag => shortTag(id);
 }
 
@@ -186,7 +248,12 @@ class MeshNode {
   bool _background = false;
   int _ticks = 0;
 
+  /// Seuil de foule pour les annonces de quartier (modifiable pour les tests).
+  int crowd = kCrowd;
+  DateTime? _lastFarAnn;
+
   void start() {
+    startedAt ??= DateTime.now();
     rotateKeyIfNeeded();
     _announce();
     _startTimer();
@@ -194,6 +261,28 @@ class MeshNode {
 
   /// Nombre de personnes en ligne (moi non compris).
   int get onlineCount => people.values.where((p) => p.online).length;
+
+  DateTime? startedAt;
+
+  /// Nombre de téléphones FIWICHAT (sans les invités) joignables en ce
+  /// moment, moi compris.
+  int get groupSize =>
+      1 + people.values.where((p) => p.online && !p.guest).length;
+
+  /// Nombre de quartiers (zones de 250 m) que je sais joindre.
+  int get zonesReachable => _best().length;
+
+  /// Petit groupe sans doute coupé du reste de la ville : moins de
+  /// [kSmallGroup] téléphones et 3 quartiers au plus, après 10 min.
+  /// Les messages pour plus loin attendent dans les poches ; l'appli conseille
+  /// comment relier le groupe (box partagée, vieux téléphone relais).
+  bool get smallGroup {
+    final t = startedAt;
+    if (t == null || DateTime.now().difference(t) < kSmallGroupAfter) {
+      return false;
+    }
+    return groupSize < kSmallGroup && zonesReachable <= 3;
+  }
 
   /// Intervalle entre deux annonces : 15 s, 22 s quand il y a foule, 30 s en
   /// arrière-plan (batterie).
@@ -205,8 +294,14 @@ class MeshNode {
     final every = announceEvery;
     _timer = Timer.periodic(every, (_) {
       rotateKeyIfNeeded();
-      _announce();
+      final now = DateTime.now();
+      final far =
+          onlineCount <= crowd ||
+          _lastFarAnn == null ||
+          now.difference(_lastFarAnn!) >= kFarEvery;
+      _announce(far: far);
       _sendNb(full: _ticks % 4 == 3);
+      _sendZv(refresh: _ticks % 3 == 2);
       // Foule qui arrive ou qui part : on adapte le rythme.
       if (announceEvery != every) _startTimer();
       // Toutes les 2 min (4 min en arrière-plan) : petit rattrapage avec un
@@ -311,6 +406,8 @@ class MeshNode {
     final isNew = !links.containsKey(link.key);
     final wasAlone = links.isEmpty;
     links[link.key] = link;
+    // Nouveau voisin : il reçoit vite mes distances vers les zones.
+    if (link.kind != 'invite') _zvSoon();
     if (isNew) {
       // On se présente, et on présente les gens qu'on connaît déjà.
       // Ma dernière annonce (si elle est récente) suffit : les autres
@@ -361,6 +458,11 @@ class MeshNode {
     _linkPeer.remove(key);
     _nb.remove(key);
     _nbSent.remove(key);
+    if (_zv.remove(key) != null) {
+      _zvDirty = true;
+      _zvSoon();
+    }
+    _zvSent.remove(key);
     // Un voisin en moins : on le dit TOUT DE SUITE aux autres. Sinon, pendant
     // quelques secondes, ils croiraient que ce voisin reçoit encore nos
     // paquets et ne les lui feraient plus suivre (un paquet pourrait se
@@ -439,7 +541,8 @@ class MeshNode {
     for (final e in _lastAnnounce.entries) {
       final (f, at) = e.value;
       // Seulement les gens encore là (vus récemment).
-      if (now.difference(at) >= kOnline) continue;
+      final far = (people[e.key]?.hops ?? 0) >= kNearHops;
+      if (now.difference(at) >= (far ? kOnlineFar : kOnline)) continue;
       if (e.key == peer || theirs.contains(_nbId(e.key))) continue;
       // Jamais avec 'h' à 0 : le voisin croirait que c'est cette personne
       // qui est au bout de la liaison (et choisirait mal ses chemins).
@@ -545,6 +648,229 @@ class MeshNode {
     if (!prevNb.contains(_nbId(peer.$1))) return false;
     final theirs = _freshNb(l.key, now);
     return theirs != null && theirs.contains(_nbId(prev));
+  }
+
+  // ---------- Boussole des quartiers ----------
+
+  String? _gpsZone;
+
+  /// Ma position (GPS, sans internet) : seule la zone de 250 m est gardée.
+  void setPosition(double lat, double lon) => setZone(zoneOf(lat, lon));
+
+  /// Pour les tests (et [setPosition]) : ma zone.
+  void setZone(String? z) {
+    if (z == _gpsZone) return;
+    _gpsZone = z;
+    _zvDirty = true;
+    _zvSoon();
+  }
+
+  /// Ma zone : la mienne (position), sinon la plus fréquente chez mes voisins.
+  String? get myZone {
+    if (_gpsZone != null) return _gpsZone;
+    final now = DateTime.now();
+    final count = <String, int>{};
+    for (final e in _linkPeer.entries) {
+      if (now.difference(e.value.$2) >= kPeerFresh) continue;
+      final z = people[e.value.$1]?.zone;
+      if (z != null) count[z] = (count[z] ?? 0) + 1;
+    }
+    if (count.isEmpty) return null;
+    return (count.entries.toList()
+          ..sort((a, b) => b.value != a.value
+              ? b.value.compareTo(a.value)
+              : a.key.compareTo(b.key)))
+        .first
+        .key;
+  }
+
+  static String? _validZone(Object? z) =>
+      z is String && z.length <= 24 && RegExp(r'^-?\d+:-?\d+$').hasMatch(z)
+      ? z
+      : null;
+
+  /// Distances de chaque voisin vers les zones : liaison -> (zones, heure).
+  final Map<String, (Map<String, int>, DateTime)> _zv = {};
+  final Map<String, Map<String, int>> _zvSent = {};
+  final Map<String, DateTime> _zvSentAt = {};
+  Map<String, (int, String?)>? _zvBest;
+  DateTime _zvBestAt = DateTime(2000);
+  bool _zvDirty = true;
+  Timer? _zvTimer;
+
+  /// Meilleure distance vers chaque zone, et la liaison qui y mène.
+  Map<String, (int, String?)> _best() {
+    final now = DateTime.now();
+    // Recalculé si un paquet a changé, ou toutes les 2 s (zone des voisins).
+    if (!_zvDirty &&
+        _zvBest != null &&
+        now.difference(_zvBestAt) < const Duration(seconds: 2)) {
+      return _zvBest!;
+    }
+    _zvBestAt = now;
+    final best = <String, (int, String?)>{};
+    final mine = myZone;
+    if (mine != null) best[mine] = (0, null);
+    for (final e in _zv.entries) {
+      if (!links.containsKey(e.key) || now.difference(e.value.$2) >= kNbFresh) {
+        continue;
+      }
+      e.value.$1.forEach((z, d) {
+        final n = d + 1;
+        if (n > kGeoHops) return;
+        final cur = best[z];
+        if (cur == null || n < cur.$1) best[z] = (n, e.key);
+      });
+    }
+    _zvBest = best;
+    _zvDirty = false;
+    return best;
+  }
+
+  /// À combien de relais je suis de la zone [z] (null : je ne sais pas).
+  int? zoneDist(String z) => _best()[z]?.$1;
+
+  /// Ce que je dis à la liaison [linkKey] : sans les zones que je joins
+  /// par elle (sinon deux voisins se renverraient une vieille distance).
+  Map<String, int> _zvFor(String linkKey) {
+    final out = <String, int>{};
+    final best = _best();
+    final list = best.entries.toList()
+      ..sort((a, b) => a.value.$1.compareTo(b.value.$1));
+    for (final e in list) {
+      if (e.value.$2 == linkKey) continue;
+      out[e.key] = e.value.$1;
+      if (out.length >= 900) break;
+    }
+    return out;
+  }
+
+  void _zvSoon() {
+    _zvTimer ??= Timer(const Duration(milliseconds: 800), () {
+      _zvTimer = null;
+      _sendZv();
+    });
+  }
+
+  /// Envoie mes distances aux voisins dont la vue a changé ([refresh] : à
+  /// tous, de temps en temps). Au plus un paquet toutes les 1,5 s par voisin.
+  void _sendZv({bool refresh = false}) {
+    final now = DateTime.now();
+    var later = false;
+    for (final l in links.values.toList()) {
+      if (l.kind == 'invite') continue;
+      final v = _zvFor(l.key);
+      final last = _zvSent[l.key];
+      final same = last != null && _sameMap(last, v);
+      if (v.isEmpty && (last == null || last.isEmpty)) continue;
+      if (same && !refresh) continue;
+      final at = _zvSentAt[l.key];
+      if (at != null && now.difference(at) < const Duration(milliseconds: 1500)) {
+        later = true;
+        continue;
+      }
+      _zvSent[l.key] = v;
+      _zvSentAt[l.key] = now;
+      final p = {'t': 'zv', 'id': _newId(), 'h': 0, 'v': v};
+      _markSeen(p['id'] as String);
+      try {
+        l.send(jsonEncode(p));
+      } catch (_) {}
+    }
+    if (later) {
+      _zvTimer ??= Timer(const Duration(milliseconds: 1500), () {
+        _zvTimer = null;
+        _sendZv();
+      });
+    }
+  }
+
+  static bool _sameMap(Map<String, int> a, Map<String, int> b) =>
+      a.length == b.length && a.entries.every((e) => b[e.key] == e.value);
+
+  void _onZv(Map<String, dynamic> p, String fromLink) {
+    if (!links.containsKey(fromLink)) return;
+    final v = p['v'];
+    if (v is! Map || v.length > 1000) return;
+    final m = <String, int>{};
+    v.forEach((k, d) {
+      if (k is String && _validZone(k) != null && d is int && d >= 0) {
+        if (d < kGeoHops) m[k] = d;
+      }
+    });
+    final before = _best();
+    final isNew = !_zv.containsKey(fromLink);
+    _zv[fromLink] = (m, DateTime.now());
+    if (isNew) _geoOffer(fromLink, m);
+    _zvDirty = true;
+    final after = _best();
+    if (before.length != after.length ||
+        after.entries.any((e) => before[e.key]?.$1 != e.value.$1)) {
+      _zvSoon();
+    }
+  }
+
+  /// Messages « au loin » que je relaie, gardés 6 h (en mémoire seulement) :
+  /// si un nouveau voisin est plus près de leur zone, je les lui passe. Un
+  /// message peut ainsi attendre qu'un chemin apparaisse (quelqu'un qui
+  /// traverse le pont, un téléphone qui se rallume) au lieu d'être perdu.
+  final LinkedHashMap<String, (String, DateTime)> _geoPocket = LinkedHashMap();
+  static const int kGeoPocketMax = 2000;
+
+  void _geoKeep(String id, String frame) {
+    _geoPocket.remove(id);
+    _geoPocket[id] = (frame, DateTime.now());
+    while (_geoPocket.length > kGeoPocketMax) {
+      _geoPocket.remove(_geoPocket.keys.first);
+    }
+  }
+
+  void _geoOffer(String linkKey, Map<String, int> theirs) {
+    final now = DateTime.now();
+    final out = <String>[];
+    _geoPocket.removeWhere(
+      (_, v) => now.difference(v.$2) > const Duration(hours: 6),
+    );
+    for (final e in _geoPocket.entries) {
+      Map<String, dynamic> p;
+      try {
+        p = jsonDecode(e.value.$1) as Map<String, dynamic>;
+      } catch (_) {
+        continue;
+      }
+      final gz = p['gz'];
+      if (gz is! String) continue;
+      final their = theirs[gz];
+      final mine = zoneDist(gz);
+      if (their == null || (mine != null && their >= mine)) continue;
+      // Il est plus près : je le lui passe, avec ma distance (il le relaiera).
+      p['gd'] = mine ?? their + 1;
+      out.add(jsonEncode(p));
+    }
+    if (out.isNotEmpty) _pace(linkKey, out);
+  }
+
+  /// Pour les tests : messages « au loin » gardés.
+  int get geoPocketSize => _geoPocket.length;
+
+  /// Nombre de relais du salon : assez pour toucher ~[kSalonTarget]
+  /// personnes en ligne (16 s'il y a moins de monde).
+  int salonHops() {
+    final byHops = List<int>.filled(kMaxHops + 1, 0);
+    var total = 0;
+    for (final p in people.values) {
+      if (!p.online || p.hops >= kMaxHops) continue;
+      byHops[p.hops]++;
+      total++;
+    }
+    if (total < kSalonTarget) return kMaxHops;
+    var n = 0;
+    for (var h = 0; h < kMaxHops; h++) {
+      n += byHops[h];
+      // personnes à « h » relais d'annonce = à h+1 liaisons : portée h+1
+      if (n >= kSalonTarget) return max(4, h + 1);
+    }
+    return kMaxHops;
   }
 
   // ---------- Rattrapage (messages manqués hors de portée) ----------
@@ -786,6 +1112,46 @@ class MeshNode {
     return l != null && _skipBulk(l, DateTime.now());
   }
 
+  /// Foule : au-delà de [kTrimAbove] liaisons Bluetooth, la radio déborde
+  /// (trouvé avec la simulation de la ville). Rend la liaison Bluetooth la plus
+  /// « en double » à lâcher : la personne au bout est aussi reliée à un autre
+  /// de mes voisins (les deux le disent) et garde au moins 2 autres liaisons.
+  /// Les paquets lui arrivent donc quand même. Null s'il n'y en a pas.
+  String? trimCandidate() {
+    final now = DateTime.now();
+    final bt = links.values.where((l) => l.kind == 'proche').toList();
+    if (bt.length <= kTrimAbove) return null;
+    String? best;
+    var bestScore = 0;
+    for (final l in bt) {
+      if (redundantLink(l.key)) return l.key; // déjà joint par le Wi-Fi
+      final peer = _linkPeer[l.key];
+      if (peer == null || now.difference(peer.$2) >= kPeerFresh) continue;
+      final theirs = _freshNb(l.key, now);
+      if (theirs == null || theirs.length < 3) continue;
+      final pid = _nbId(peer.$1);
+      var common = 0;
+      for (final o in links.values) {
+        if (o.key == l.key || o.kind == 'invite') continue;
+        final op = _linkPeer[o.key];
+        if (op == null ||
+            op.$1 == peer.$1 ||
+            now.difference(op.$2) >= kPeerFresh) {
+          continue;
+        }
+        final oNb = _freshNb(o.key, now);
+        if (oNb != null && oNb.contains(pid) && theirs.contains(_nbId(op.$1))) {
+          common++;
+        }
+      }
+      if (common > bestScore) {
+        bestScore = common;
+        best = l.key;
+      }
+    }
+    return best;
+  }
+
   /// Vrai si [peer] est joignable en direct par le Wi-Fi (routeur, box…).
   bool _onWifi(String peer, DateTime now) => _linkPeer.entries.any(
     (e) =>
@@ -865,6 +1231,9 @@ class MeshNode {
     // bloquer les messages pendant un envoi.
     final isChunk =
         frame.length > 12 && frame.substring(0, 12).contains('"fc"');
+    // Les messages privés (et leurs accusés) ont aussi leur propre limite :
+    // une foule d'annonces ne peut plus les faire refuser.
+    final isPrivate = !isChunk && isPrivateFrame(frame);
     if (frame.length > kMaxFrame) {
       dropped++;
       return;
@@ -880,7 +1249,11 @@ class MeshNode {
         (!frame.contains('"ann"') || !frame.contains('"h":0,'))) {
       return;
     }
-    if (!(isChunk ? _allowChunk(fromLink) : _allow(fromLink))) {
+    if (!(isChunk
+        ? _allowChunk(fromLink)
+        : isPrivate
+        ? _allowPrivate(fromLink)
+        : _allow(fromLink))) {
       _dropFrom(fromLink);
       return;
     }
@@ -896,6 +1269,11 @@ class MeshNode {
     // la fait jamais suivre.
     if (p['t'] == 'syn') {
       if (_markSeen(id)) _onSyn(p, fromLink);
+      return;
+    }
+    // Distances de mon voisin vers chaque zone : pour lui seul.
+    if (p['t'] == 'zv') {
+      if (_markSeen(id)) _onZv(p, fromLink);
       return;
     }
     // Liste des voisins de mon voisin : pour lui seul, jamais relayée.
@@ -927,7 +1305,34 @@ class MeshNode {
     if (p['t'] == 'dm') _carryFrame(id, frame);
     if (p['t'] == 'ann' && hops == 0) _notePeer(fromLink, p['src'] as String);
     // 'r' : annonce redonnée à un seul nouveau voisin, pas à relayer.
-    if (hops + 1 < kMaxHops && p['r'] != 1) {
+    // Privé « au loin » : il suit la boussole des quartiers.
+    final gz = p['gz'];
+    if (p['t'] == 'dm' && gz is String && gz.length <= 24) {
+      final myD = zoneDist(gz);
+      final prevD = p['gd'];
+      final bool go;
+      if (myD == null || prevD is! int) {
+        // Pas de boussole ici : comme un message normal (près du départ).
+        go = hops + 1 < kMaxHops;
+      } else {
+        go =
+            hops + 1 < kGeoHops &&
+            (myD < prevD || myD <= 1 || (p['gl'] == 1 && myD == prevD));
+      }
+      if (go) {
+        p['h'] = hops + 1;
+        if (myD != null) p['gd'] = myD;
+        final f = jsonEncode(p);
+        _geoKeep(id, f);
+        _flood(f, except: fromLink, prune: p['bf'] != 1);
+      }
+      return;
+    }
+    // 'hm' : nombre de relais max voulu par l'expéditeur (annonce de quartier,
+    // salon qui s'arrête quand il a touché assez de monde).
+    final hm = p['hm'];
+    final maxHops = hm is int && hm > 0 && hm < kMaxHops ? hm : kMaxHops;
+    if (hops + 1 < maxHops && p['r'] != 1) {
       p['h'] = hops + 1;
       _flood(jsonEncode(p), except: fromLink, prune: p['bf'] != 1);
     }
@@ -969,6 +1374,24 @@ class MeshNode {
     _buckets[link] = (t - 1, now);
     return true;
   }
+
+  /// Messages privés et accusés : leur propre limite, aussi large que la
+  /// limite générale (120 d'avance, +40 par seconde et par voisin).
+  bool _allowPrivate(String link) {
+    final now = DateTime.now();
+    final (tokens, at) = _dmBuckets[link] ?? (120.0, now);
+    final t = (tokens + now.difference(at).inMilliseconds / 25)
+        .clamp(0, 120)
+        .toDouble();
+    if (t < 1) {
+      _dmBuckets[link] = (t, now);
+      return false;
+    }
+    _dmBuckets[link] = (t - 1, now);
+    return true;
+  }
+
+  final Map<String, (double, DateTime)> _dmBuckets = {};
 
   /// Morceaux de photos : 150 d'avance, +60 par seconde et par voisin.
   bool _allowChunk(String link) {
@@ -1108,6 +1531,8 @@ class MeshNode {
       ..name = name
       ..encId = x
       ..guest = p['guest'] == true
+      ..hops = (p['h'] as num?)?.toInt() ?? 0
+      ..zone = _validZone(p['z']) ?? person.zone
       ..lastSeen = DateTime.now();
     // Une annonce « pour ce voisin seul » ('r') est gardée sans cette marque :
     // quand je la présente plus tard à d'autres, elle doit pouvoir continuer
@@ -1279,6 +1704,12 @@ class MeshNode {
       () => Person(opened.fromId, opened.fromName),
     );
     person.lastSeen = DateTime.now();
+    final oz = _validZone(opened.zone);
+    if (oz != null) person.zone = oz;
+    // Clé jointe par quelqu'un de loin (jamais annoncé ici) : pour répondre.
+    if (person.encId == null && opened.encKey != null) {
+      person.encId = opened.encKey;
+    }
     if (opened.ack != null) {
       // Accusé de réception : le destinataire a bien reçu mon message.
       for (final m in convo) {
@@ -1301,7 +1732,8 @@ class MeshNode {
       final later = _lateAcks.putIfAbsent(opened.fromId, () => <String>{});
       if (_lateAcks.length <= 200 && later.length < 50) later.add(opened.mid!);
     }
-    if (opened.mid != null && person.encId != null) {
+    // (Sans sa clé du jour, l'accusé part avec sa clé de secours permanente.)
+    if (opened.mid != null) {
       final ack = _seal({'ack': opened.mid}, opened.fromId);
       if (ack != null) _flood(ack);
     }
@@ -1339,10 +1771,21 @@ class MeshNode {
     int? ts,
     Map<String, dynamic>? mediaJson,
     bool carry = true,
+    bool loose = false,
   }) {
-    final enc = people[to]?.encId;
+    final person = people[to];
+    if (person == null) return null;
+    // Clé du jour connue et récente (moins de 2 jours et demi) : on s'en sert.
+    // Sinon (jamais reçue, ou on ne s'est pas vus depuis), la clé de secours
+    // permanente tirée de son code d'identité.
+    final fresh =
+        person.encId != null &&
+        (person.lastAnnTs == 0 ||
+            DateTime.now().millisecondsSinceEpoch - person.lastAnnTs <
+                const Duration(hours: 60).inMilliseconds);
+    final enc = fresh ? person.encId : longTermEncId(to);
     if (enc == null) return null;
-    final p = {
+    final p = <String, dynamic>{
       't': 'dm',
       'id': _newId(),
       'h': 0,
@@ -1356,8 +1799,24 @@ class MeshNode {
         mid: body['mid'],
         ack: body['ack'],
         media: mediaJson,
+        zone: myZone,
+        withKey: person.hops >= kGeoFar || !person.online,
       ),
     };
+    // Loin (ou plus vu) et sa zone connue : boussole des quartiers.
+    final tz = person.zone;
+    if (tz != null && (person.hops >= kGeoFar || !person.online)) {
+      // Distance inconnue (pas de chemin en ce moment) : 999, le message
+      // part autour de moi et attend chez les relais qu'un chemin apparaisse.
+      p['gz'] = tz;
+      p['gd'] = zoneDist(tz) ?? 999;
+      if (loose) p['gl'] = 1;
+    }
+    // Proche et en ligne : juste la portée qu'il faut (sa distance + 4
+    // relais de marge), pas tout le quartier.
+    if (p['gz'] == null && person.online && person.hops + 4 < kMaxHops) {
+      p['hm'] = person.hops + 5;
+    }
     _markSeen(p['id'] as String);
     final frame = jsonEncode(p);
     if (carry) _carryFrame(p['id'] as String, frame);
@@ -1366,11 +1825,18 @@ class MeshNode {
 
   // ---------- Envoi ----------
 
-  void _announce() {
+  /// Pour les tests : s'annoncer tout de suite.
+  void announceNow({bool far = true}) => _announce(far: far);
+
+  /// [far] : faux pour une annonce de quartier (4 relais max, voir [kNearHops]).
+  void _announce({bool far = true}) {
+    if (far) _lastFarAnn = DateTime.now();
     final p = <String, dynamic>{
       't': 'ann',
       'id': _newId(),
       'h': 0,
+      if (!far) 'hm': kNearHops,
+      if (myZone != null) 'z': myZone,
       'src': myId,
       'x': me.encId,
       'name': myName,
@@ -1408,6 +1874,8 @@ class MeshNode {
         'text': text,
         'ts': now.millisecondsSinceEpoch,
       };
+      final sh = salonHops();
+      if (sh < kMaxHops) p['hm'] = sh;
       p['sig'] = me.sign(grpFields(p));
       msg.sig = p['sig'] as String;
       _markSeen(mid);
@@ -1422,6 +1890,29 @@ class MeshNode {
     }
     if (links.isEmpty || frame == null) msg.failed = true;
     if (frame != null) _flood(frame);
+    if (frame != null && convo != kGroupId && frame.contains('"gz":')) {
+      final id = (jsonDecode(frame) as Map<String, dynamic>)['id'] as String;
+      _geoKeep(id, frame);
+      // Pas d'accusé dans une minute : 2e essai par un chemin plus large ;
+      // toujours rien au bout de 10 min : 3e essai.
+      for (final wait in [kGeoRetry, kGeoRetry * 10]) {
+        Timer(wait, () {
+          if (msg.delivered || _timer == null) return;
+          final again = _seal(
+            {'mid': mid},
+            convo,
+            text: text,
+            ts: now.millisecondsSinceEpoch,
+            loose: true,
+          );
+          if (again == null) return;
+          final aid =
+              (jsonDecode(again) as Map<String, dynamic>)['id'] as String;
+          if (again.contains('"gz":')) _geoKeep(aid, again);
+          _flood(again);
+        });
+      }
+    }
     _notify();
   }
 
@@ -1544,6 +2035,7 @@ class MeshNode {
           'x': p.encId,
           'v': p.verified,
           'a': p.lastAnnTs,
+          if (p.zone != null) 'z': p.zone,
         },
     },
     'convos': conversations.map(
@@ -1569,6 +2061,7 @@ class MeshNode {
         p.encId = v['x'] as String?;
         p.verified = v['v'] == true;
         p.lastAnnTs = (v['a'] as num?)?.toInt() ?? 0;
+        p.zone = _validZone(v['z']) ?? p.zone;
         p.lastSeen = DateTime.fromMillisecondsSinceEpoch(0);
       });
       (j['convos'] as Map<String, dynamic>).forEach((k, v) {

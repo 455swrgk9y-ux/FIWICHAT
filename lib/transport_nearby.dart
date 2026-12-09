@@ -106,6 +106,46 @@ class NearbyTransport {
 
   int get _busyCount => _connected.length + _connecting.length;
 
+  /// Liaisons lâchées parce qu'en double (foule) : pas rappelées, et refusées
+  /// si elles rappellent, pendant 10 min.
+  final Map<String, DateTime> _trimmed = {};
+  static const Duration kTrimRest = Duration(minutes: 10);
+  DateTime _nextTrim = DateTime.now().add(const Duration(seconds: 60));
+  DateTime? _crowdUntil;
+
+  /// En foule (une liaison lâchée il y a moins de 10 min), on n'appelle plus
+  /// que jusqu'à [kTrimAbove] voisins : inutile d'en prendre plus pour les
+  /// lâcher ensuite.
+  int get _callMax {
+    final c = _crowdUntil;
+    return c != null && DateTime.now().isBefore(c) ? kTrimAbove : kCallMax;
+  }
+
+  bool _resting(String id, DateTime now) {
+    final t = _trimmed[id];
+    if (t == null) return false;
+    if (now.difference(t) < kTrimRest) return true;
+    _trimmed.remove(id);
+    return false;
+  }
+
+  /// Une liaison en double de moins, au plus une par minute environ (au
+  /// hasard entre 45 et 75 s : deux voisins ne lâchent pas en même temps).
+  void _trim(DateTime now) {
+    if (now.isBefore(_nextTrim)) return;
+    _nextTrim = now.add(Duration(seconds: 45 + Random().nextInt(31)));
+    final key = mesh.trimCandidate();
+    if (key == null || !key.startsWith('nb:')) return;
+    final id = key.substring(3);
+    if (!_connected.contains(id)) return;
+    _trimmed[id] = now;
+    _crowdUntil = now.add(kTrimRest);
+    try {
+      Nearby().disconnectFromEndpoint(id);
+    } catch (_) {}
+    _onDisconnected(id);
+  }
+
   /// Une liaison vers quelqu'un qu'on joint déjà par le Wi-Fi (à libérer en
   /// premier quand c'est plein).
   String? _redundant() {
@@ -224,11 +264,13 @@ class NearbyTransport {
       final last = _lastRx[id];
       if (last != null && now.difference(last) > kSilent) _reconnect(id);
     }
+    _trim(now);
     for (final e in _seen.entries.toList()) {
       final id = e.key, s = e.value;
       if (_connected.contains(id) || _connecting.contains(id)) continue;
+      if (_resting(id, now)) continue;
       // Déjà assez de voisins : on laisse les autres nous appeler.
-      if (_busyCount >= kCallMax) break;
+      if (_busyCount >= _callMax) break;
       // Si c'est à l'autre d'appeler, on lui laisse 8 secondes.
       final mine = shouldInitiate(token, s.name);
       if (!mine && now.difference(s.found) < const Duration(seconds: 8)) {
@@ -267,6 +309,14 @@ class NearbyTransport {
     _names[id] = info.endpointName;
     // Plein : on libère une liaison en trop (déjà joint par le Wi-Fi), sinon
     // on refuse poliment ; le nouveau venu se reliera à un autre voisin.
+    // Liaison lâchée il y a peu parce qu'en double : on ne la reprend pas
+    // tant qu'on a assez de voisins.
+    if (!_connecting.contains(id) &&
+        _resting(id, DateTime.now()) &&
+        _connected.length >= kTrimAbove) {
+      Nearby().rejectConnection(id).catchError((_) => false);
+      return;
+    }
     if (!_connecting.contains(id) && _busyCount >= kAcceptMax) {
       final spare = _redundant();
       if (spare == null) {

@@ -155,6 +155,12 @@ class AppServices {
       const Duration(seconds: 5),
       (_) => _watchRadios(),
     );
+    // Boussole des quartiers : ma zone de 250 m, toutes les 5 min.
+    unawaited(_watchPosition());
+    _posTimer = Timer.periodic(
+      const Duration(minutes: 5),
+      (_) => _watchPosition(),
+    );
     try {
       // Android : garde FIWICHAT actif en arrière-plan pour recevoir et relayer.
       await _wifiChannel.invokeMethod('startKeepAlive');
@@ -182,9 +188,17 @@ class AppServices {
 
   void stopWatchingRadios() => _radioTimer?.cancel();
 
+  Timer? _posTimer;
+
+  Future<void> _watchPosition() async {
+    final p = await lastLocation();
+    if (p != null) mesh.setPosition(p.$1, p.$2);
+  }
+
   void dispose() {
     _life?.dispose();
     _radioTimer?.cancel();
+    _posTimer?.cancel();
   }
 
   /// Une notification par conversation (la nouvelle remplace l'ancienne).
@@ -539,6 +553,7 @@ class HomeScreen extends StatelessWidget {
               _UpdateBanner(services: services),
               _RadiosBanner(services: services),
               _RouterAlert(services: services),
+              _SmallGroupCard(services: services),
               if (mesh.nameUsedByOther(mesh.myName))
                 Card(
                   margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
@@ -768,6 +783,76 @@ class _UpdateBanner extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+/// Petit groupe coupé du reste de la ville : dit que les messages attendent
+/// et comment relier le groupe (box partagée, vieux téléphone relais).
+class _SmallGroupCard extends StatefulWidget {
+  const _SmallGroupCard({required this.services});
+  final AppServices services;
+  /// Masqué jusqu'à cette heure (bouton « Plus tard »).
+  static DateTime? hiddenUntil;
+  @override
+  State<_SmallGroupCard> createState() => _SmallGroupCardState();
+}
+
+class _SmallGroupCardState extends State<_SmallGroupCard> {
+  @override
+  Widget build(BuildContext context) {
+    final mesh = widget.services.mesh;
+    final h = _SmallGroupCard.hiddenUntil;
+    if (!mesh.smallGroup || (h != null && DateTime.now().isBefore(h))) {
+      return const SizedBox.shrink();
+    }
+    final n = mesh.groupSize;
+    return Card(
+      key: const Key('small-group'),
+      margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      color: Theme.of(context).colorScheme.secondaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              n <= 1
+                  ? 'Personne n\'est relié à vous pour l\'instant'
+                  : 'Votre groupe est petit ($n téléphones) : il est sans doute coupé du reste de la ville',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Vos messages pour plus loin attendent et partiront dès que quelqu\'un '
+              'fera le lien (même en passant à pied). Pour relier le groupe : '
+              'ouvrez votre box aux voisins, ou laissez un vieux téléphone branché '
+              'avec FIWICHAT près d\'une fenêtre ou au bout de la rue, du côté où '
+              'il y a d\'autres maisons.',
+            ),
+            Wrap(
+              spacing: 8,
+              children: [
+                TextButton.icon(
+                  key: const Key('small-group-box'),
+                  onPressed: () => openRouterScreen(context, widget.services),
+                  icon: const Icon(Icons.router),
+                  label: const Text('Ouvrir ma box'),
+                ),
+                TextButton(
+                  key: const Key('small-group-later'),
+                  onPressed: () => setState(
+                    () => _SmallGroupCard.hiddenUntil = DateTime.now().add(
+                      const Duration(hours: 12),
+                    ),
+                  ),
+                  child: const Text('Plus tard'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

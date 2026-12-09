@@ -56,4 +56,19 @@ void main() {
     await tester.scrollUntilVisible(find.text('Et la radio ?'), 200);
     expect(find.text('Et la radio ?'), findsOneWidget);
   });
+
+  testWidgets('petit groupe coupé : la carte explique et se masque', (
+    tester,
+  ) async {
+    final mesh = MeshNode(me: Identity.generate(), myName: 'Moi')
+      ..startedAt = DateTime.now().subtract(const Duration(minutes: 20));
+    final services = AppServices(mesh);
+    await tester.pumpWidget(FiwiApp(home: HomeScreen(services: services)));
+    await tester.pump();
+    expect(find.byKey(const Key('small-group')), findsOneWidget);
+    expect(find.textContaining('vieux téléphone'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('small-group-later')));
+    await tester.pump();
+    expect(find.byKey(const Key('small-group')), findsNothing);
+  });
 }
