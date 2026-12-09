@@ -19,6 +19,7 @@ import 'dart:typed_data';
 
 import 'crypto.dart';
 import 'media.dart';
+import 'link_queue.dart' show isPrivateFrame;
 
 const String kGroupId = 'tous';
 
@@ -66,6 +67,14 @@ const int kCrowd = 30;
 /// m'écrire. Sans ça, une ville où tout le monde est en ligne noie chaque
 /// téléphone sous des centaines d'annonces par seconde.
 const int kNearHops = 4;
+
+/// Au-delà de 4 liaisons Bluetooth, on lâche celles en double (foule).
+const int kTrimAbove = 4;
+
+/// Petit groupe coupé : moins de 150 téléphones et 3 quartiers au plus,
+/// après 10 min d'écoute.
+const kSmallGroup = 150;
+const kSmallGroupAfter = Duration(minutes: 10);
 const Duration kFarEvery = Duration(minutes: 5);
 
 /// Quelqu'un de loin (annonce venue de plus de 4 relais) reste « en ligne »
@@ -244,6 +253,7 @@ class MeshNode {
   DateTime? _lastFarAnn;
 
   void start() {
+    startedAt ??= DateTime.now();
     rotateKeyIfNeeded();
     _announce();
     _startTimer();
@@ -251,6 +261,28 @@ class MeshNode {
 
   /// Nombre de personnes en ligne (moi non compris).
   int get onlineCount => people.values.where((p) => p.online).length;
+
+  DateTime? startedAt;
+
+  /// Nombre de téléphones FIWICHAT (sans les invités) joignables en ce
+  /// moment, moi compris.
+  int get groupSize =>
+      1 + people.values.where((p) => p.online && !p.guest).length;
+
+  /// Nombre de quartiers (zones de 250 m) que je sais joindre.
+  int get zonesReachable => _best().length;
+
+  /// Petit groupe sans doute coupé du reste de la ville : moins de
+  /// [kSmallGroup] téléphones et 3 quartiers au plus, après 10 min.
+  /// Les messages pour plus loin attendent dans les poches ; l'appli conseille
+  /// comment relier le groupe (box partagée, vieux téléphone relais).
+  bool get smallGroup {
+    final t = startedAt;
+    if (t == null || DateTime.now().difference(t) < kSmallGroupAfter) {
+      return false;
+    }
+    return groupSize < kSmallGroup && zonesReachable <= 3;
+  }
 
   /// Intervalle entre deux annonces : 15 s, 22 s quand il y a foule, 30 s en
   /// arrière-plan (batterie).
@@ -1080,6 +1112,46 @@ class MeshNode {
     return l != null && _skipBulk(l, DateTime.now());
   }
 
+  /// Foule : au-delà de [kTrimAbove] liaisons Bluetooth, la radio déborde
+  /// (trouvé avec la simulation de la ville). Rend la liaison Bluetooth la plus
+  /// « en double » à lâcher : la personne au bout est aussi reliée à un autre
+  /// de mes voisins (les deux le disent) et garde au moins 2 autres liaisons.
+  /// Les paquets lui arrivent donc quand même. Null s'il n'y en a pas.
+  String? trimCandidate() {
+    final now = DateTime.now();
+    final bt = links.values.where((l) => l.kind == 'proche').toList();
+    if (bt.length <= kTrimAbove) return null;
+    String? best;
+    var bestScore = 0;
+    for (final l in bt) {
+      if (redundantLink(l.key)) return l.key; // déjà joint par le Wi-Fi
+      final peer = _linkPeer[l.key];
+      if (peer == null || now.difference(peer.$2) >= kPeerFresh) continue;
+      final theirs = _freshNb(l.key, now);
+      if (theirs == null || theirs.length < 3) continue;
+      final pid = _nbId(peer.$1);
+      var common = 0;
+      for (final o in links.values) {
+        if (o.key == l.key || o.kind == 'invite') continue;
+        final op = _linkPeer[o.key];
+        if (op == null ||
+            op.$1 == peer.$1 ||
+            now.difference(op.$2) >= kPeerFresh) {
+          continue;
+        }
+        final oNb = _freshNb(o.key, now);
+        if (oNb != null && oNb.contains(pid) && theirs.contains(_nbId(op.$1))) {
+          common++;
+        }
+      }
+      if (common > bestScore) {
+        bestScore = common;
+        best = l.key;
+      }
+    }
+    return best;
+  }
+
   /// Vrai si [peer] est joignable en direct par le Wi-Fi (routeur, box…).
   bool _onWifi(String peer, DateTime now) => _linkPeer.entries.any(
     (e) =>
@@ -1159,6 +1231,9 @@ class MeshNode {
     // bloquer les messages pendant un envoi.
     final isChunk =
         frame.length > 12 && frame.substring(0, 12).contains('"fc"');
+    // Les messages privés (et leurs accusés) ont aussi leur propre limite :
+    // une foule d'annonces ne peut plus les faire refuser.
+    final isPrivate = !isChunk && isPrivateFrame(frame);
     if (frame.length > kMaxFrame) {
       dropped++;
       return;
@@ -1174,7 +1249,11 @@ class MeshNode {
         (!frame.contains('"ann"') || !frame.contains('"h":0,'))) {
       return;
     }
-    if (!(isChunk ? _allowChunk(fromLink) : _allow(fromLink))) {
+    if (!(isChunk
+        ? _allowChunk(fromLink)
+        : isPrivate
+        ? _allowPrivate(fromLink)
+        : _allow(fromLink))) {
       _dropFrom(fromLink);
       return;
     }
@@ -1295,6 +1374,24 @@ class MeshNode {
     _buckets[link] = (t - 1, now);
     return true;
   }
+
+  /// Messages privés et accusés : leur propre limite, aussi large que la
+  /// limite générale (120 d'avance, +40 par seconde et par voisin).
+  bool _allowPrivate(String link) {
+    final now = DateTime.now();
+    final (tokens, at) = _dmBuckets[link] ?? (120.0, now);
+    final t = (tokens + now.difference(at).inMilliseconds / 25)
+        .clamp(0, 120)
+        .toDouble();
+    if (t < 1) {
+      _dmBuckets[link] = (t, now);
+      return false;
+    }
+    _dmBuckets[link] = (t - 1, now);
+    return true;
+  }
+
+  final Map<String, (double, DateTime)> _dmBuckets = {};
 
   /// Morceaux de photos : 150 d'avance, +60 par seconde et par voisin.
   bool _allowChunk(String link) {

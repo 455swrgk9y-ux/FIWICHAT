@@ -273,7 +273,7 @@ MAX_NEARBY = 7  # appels 5 + acceptés 7, en pratique ~7 liaisons Bluetooth
 WIFI_RANGE = 30.0  # portée d'une box à travers les murs (m)
 
 
-def build_net(city: City, active: np.ndarray, seed=3, relays=(), share=0.0) -> Net:
+def build_net(city: City, active: np.ndarray, seed=3, relays=(), share=0.0, trim_bt=0) -> Net:
     rng = np.random.default_rng(seed)
     idx = np.where(active & (city.phone == 1))[0]
     pos = city.pos[idx]
@@ -344,6 +344,27 @@ def build_net(city: City, active: np.ndarray, seed=3, relays=(), share=0.0) -> N
             kind[(a, b)] = kind[(b, a)] = "bt"
             deg[a] += 1
             deg[b] += 1
+    if trim_bt:
+        # Foule : un téléphone qui a plus de [trim_bt] liaisons Bluetooth lâche
+        # celles vers un voisin qu'un autre de ses voisins touche déjà
+        # (triangle) : le paquet arrive quand même, la radio respire.
+        for a in range(n):
+            bts = [b for b in adj[a] if kind.get((a, b)) == "bt"]
+            if len(bts) <= trim_bt:
+                continue
+            # les plus « redondants » d'abord (le plus de voisins en commun)
+            bts.sort(key=lambda b: -len(adj[a] & adj[b]))
+            for b in bts:
+                if sum(1 for c in adj[a] if kind.get((a, c)) == "bt") <= trim_bt:
+                    break
+                if b >= len(idx) or a >= len(idx):
+                    continue  # on garde les relais fixes
+                if not (adj[a] & adj[b]):
+                    continue  # pas de triangle : liaison utile
+                adj[a].discard(b)
+                adj[b].discard(a)
+                kind.pop((a, b), None)
+                kind.pop((b, a), None)
     # Invités iPhone : accrochés au téléphone Android le plus proche (< 30 m,
     # 8 invités max par hôte).
     guests = defaultdict(list)
@@ -621,6 +642,9 @@ class Plan:
     dm_adaptive: bool = False  # portée du privé = distance du destinataire + 3
     salon_auto: int = 0  # >0 : le salon s'arrête quand il a touché ~X personnes
     geo: bool = False  # privé au loin par couloir géographique
+    geo_tries: int = 2  # essais du privé au loin (2 = tour 1 ; 3 = avec l'essai à 10 min)
+    dtn: bool = False  # poche des quartiers coupés (6 h)
+    dm_priority: bool = False  # privés d'abord dans la file de chaque liaison
     grp_every: float = 1200.0
     dm_every: float = 600.0
 
@@ -695,11 +719,13 @@ def load2(net: Net, plan: Plan, k=150, seed=5):
     tree = cKDTree(xy)
     recv = np.zeros(n)
     bt = np.zeros(n)
+    bt_dm = np.zeros(n)
     rbytes = defaultdict(float)
     edge = defaultdict(float)
+    edge_dm = defaultdict(float)
     router = getattr(net, "router", np.full(n, -1))
 
-    def run(ttl_of, rate, size):
+    def run(ttl_of, rate, size, dm=False):
         srcs = nprng.choice(n, size=k, p=weight / total)
         f_scale = total / k * rate
         for s in srcs:
@@ -719,10 +745,15 @@ def load2(net: Net, plan: Plan, k=150, seed=5):
                 if net.kind.get((a, b)) == "bt":
                     bt[a] += f_scale * size
                     bt[b] += f_scale * size
+                    if dm:
+                        bt_dm[a] += f_scale * size
+                        bt_dm[b] += f_scale * size
                 else:
                     rbytes[router[a]] += 2 * f_scale * size  # téléphone -> box -> téléphone
             for e in f.firsts:
                 edge[e] += f_scale
+                if dm:
+                    edge_dm[e] += f_scale
 
     run(lambda s: plan.ann_near_ttl, 1 / 22, SIZES["ann"])
     if plan.ann_mid_every:
@@ -739,14 +770,15 @@ def load2(net: Net, plan: Plan, k=150, seed=5):
             return ("compass", r)
         return dm_ttl(net, plan, s, r)
 
-    run(dmt, 2 / plan.dm_every, (SIZES["dm"] + SIZES["ack"]) / 2)
+    run(dmt, 2 / plan.dm_every, (SIZES["dm"] + SIZES["ack"]) / 2, dm=True)
     cpu = recv * CPU_MS / 1000
     radio = bt / BT_BPS
     rload = {r: b / WIFI_BPS for r, b in rbytes.items() if r >= 0}
     # un téléphone sur une box saturée est aussi débordé
     wifi = np.array([rload.get(router[i], 0.0) for i in range(n)])
     return {"cpu": cpu, "radio": radio, "wifi": wifi, "unique_rate": recv,
-            "edge_rate": dict(edge), "rho": np.maximum(np.maximum(cpu, radio), wifi)}
+            "edge_rate": dict(edge), "rho": np.maximum(np.maximum(cpu, radio), wifi),
+            "radio_dm": bt_dm / BT_BPS, "edge_dm": dict(edge_dm)}
 
 
 def hop_ms2(cpu_v, radio_u, kind):
@@ -756,24 +788,48 @@ def hop_ms2(cpu_v, radio_u, kind):
 def deliveries2(net, L, plan, samples=600, seed=9):
     rng = random.Random(seed)
     n = len(net.adj)
-    drop = drop_prob(L["cpu"], np.maximum(L["radio"], L["wifi"]), L["edge_rate"], n)
+    radio = np.maximum(L["radio"], L["wifi"])
+    edges = L["edge_rate"]
+    if plan.dm_priority and "radio_dm" in L:
+        # Les privés et accusés passent avant tout le reste dans la file de
+        # chaque liaison et ont leur propre anti-spam : seuls les autres
+        # privés les retardent (la box, elle, ne trie pas).
+        radio = np.maximum(L["radio_dm"], L["wifi"])
+        edges = L["edge_dm"]
+    drop = drop_prob(L["cpu"], radio, edges, n)
     xy = net.pos[: net.people, :2]
     tree = cKDTree(xy)
     out = []
-    delay_extra = None
+    comp = components(net) if plan.geo else None
     for _ in range(samples):
         s = rng.randrange(net.people)
         r = pick_recipient(net, tree, xy, s, rng)
         if r == s:
             continue
+        tries = 1
         if plan.geo and geo_needed(net, s, r):
             f = compass_flood(net, s, r, rng, drop=drop)
-            if r not in f.hop:
+            # Pas d'accusé : nouvel essai plus large après 1 min, puis après 10 min.
+            for _t in range(plan.geo_tries - 1):
+                if r in f.hop:
+                    break
+                tries += 1
                 f = compass_flood(net, s, r, rng, drop=drop, loose=True)
-                if delay_extra is not None:
-                    pass
         else:
             f = flood(net, s, ttl=dm_ttl(net, plan, s, r), rng=rng, drop=drop)
+        cut = bool(comp is not None and comp[s] != comp[r])
+        dtn = 0.0
+        if plan.geo and plan.dtn and r not in f.hop and cut:
+            # Quartier coupé : le message attend (6 h) dans la poche de ceux qui
+            # l'ont relayé. Il passe dès que l'un d'eux marche jusqu'au groupe du
+            # destinataire (probabilité DTN_Q par porteur, estimation prudente).
+            # Seuls comptent les porteurs à moins de 300 m du bord le plus proche.
+            hs = np.fromiter(f.hop.keys(), int)
+            hs = hs[hs < net.people]
+            if len(hs):
+                dd = np.hypot(*(net.pos[hs, :2] - net.pos[r, :2]).T)
+                near = int((dd <= dd.min() + 300.0).sum())
+                dtn = 1.0 - (1.0 - DTN_Q) ** near
         ok = r in f.hop
         delay = None
         if ok:
@@ -781,9 +837,10 @@ def deliveries2(net, L, plan, samples=600, seed=9):
             v = r
             while f.parent[v] is not None:
                 u = f.parent[v]
-                delay += hop_delay_ms(L["cpu"][v], max(L["radio"][u], L["wifi"][u]), net.kind.get((u, v), "bt"))
+                delay += hop_delay_ms(L["cpu"][v], radio[u], net.kind.get((u, v), "bt"))
                 v = u
-        out.append({"dist": float(np.hypot(*(xy[s] - xy[r]))), "ok": ok, "delay_ms": delay})
+        out.append({"dist": float(np.hypot(*(xy[s] - xy[r]))), "ok": ok, "delay_ms": delay,
+                    "tries": tries, "dtn": dtn, "cut": cut})
     return out
 
 
@@ -818,6 +875,7 @@ def salon2(net, L, plan, samples=120, seed=11):
 GEO_CELL = 100.0
 GEO_MARGIN = 150.0
 GEO_HOPS = 200
+DTN_Q = 0.01  # chance qu'un porteur proche du bord rejoigne l'autre groupe en 6 h (prudent)
 
 
 def zone(p):

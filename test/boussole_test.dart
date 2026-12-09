@@ -113,4 +113,27 @@ void main() {
     expect(zoneOf(48.8566, 2.3522), z);
     expect(zoneOf(48.8566 + 0.01, 2.3522), isNot(z)); // ~1,1 km au nord
   });
+
+  test('petit groupe coupé : repéré après 10 min, pas dans une foule', () async {
+    final net = SimNet();
+    for (final n in ['a', 'b', 'c']) {
+      net.add(n);
+    }
+    net.link('a', 'b');
+    net.link('b', 'c');
+    await net.settle();
+    final a = net.nodes['a']!;
+    expect(a.groupSize, 3);
+    expect(a.smallGroup, isFalse); // trop tôt pour juger
+    a.startedAt = DateTime.now().subtract(const Duration(minutes: 11));
+    expect(a.smallGroup, isTrue);
+    // Une foule autour : plus un petit groupe.
+    for (var i = 0; i < 160; i++) {
+      a.people['p$i'] = Person('p$i', 'x')
+        ..hops = 3
+        ..lastSeen = DateTime.now();
+    }
+    expect(a.smallGroup, isFalse);
+    net.stop();
+  });
 }
