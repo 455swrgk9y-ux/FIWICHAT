@@ -170,7 +170,7 @@ def chart_maps():
     fig, axs = plt.subplots(1, 2, figsize=(13, 6.6), dpi=130)
     cols = ["#f3d7c8", "#f4a06f", "#c4400a"]
     for ax, rho, nodes, title in ((axs[0], d["rho0"], d["net0_nodes"], "Appli de départ"),
-                                  (axs[1], d["rho4"], d["net4_nodes"], "Avec toutes les corrections")):
+                                  (axs[1], d.get("rho5", d["rho4"]), d.get("net5_nodes", d["net4_nodes"]), "Après les deux tours de corrections")):
         base_map(ax)
         ax.scatter(xy[:, 0], xy[:, 1], s=0.3, c="#e2e2e2", lw=0, zorder=2)
         p = xy[nodes]
@@ -192,7 +192,8 @@ def chart_islands():
     fig, axs = plt.subplots(1, 2, figsize=(13, 6.6), dpi=130)
     for ax, comp, nodes, title, relays in (
         (axs[0], d["comp0"], d["net0_nodes"], "Sans rien faire", []),
-        (axs[1], d["comp4"], d["net4_nodes"], "Box partagées + 5 vieux téléphones sur chaque pont", d["relays"]),
+        (axs[1], d.get("comp5", d["comp4"]), d.get("net5_nodes", d["net4_nodes"]),
+         "Box partagées, relais sur les ponts et alerte « groupe coupé »", d["relays"]),
     ):
         base_map(ax)
         comp = comp[: len(nodes)]
@@ -209,13 +210,18 @@ def chart_islands():
         if relays:
             r = np.array(relays)
             ax.scatter(r[:, 0], r[:, 1], s=26, marker="s", c=ORANGE, edgecolors="white", lw=0.8, zorder=5)
+            isl = d.get("island_relays") or []
+            if isl:
+                r = np.array(isl)
+                ax.scatter(r[:, 0], r[:, 1], s=10, marker="D", c=INK, edgecolors="white", lw=0.4, zorder=5)
         n1 = sizes[order[0]] / len(nodes)
         ax.set_title(f"{title}\nle plus grand réseau relie {round(100 * n1)} % des téléphones", fontsize=12, loc="left")
     from matplotlib.lines import Line2D
     h = [Line2D([], [], marker="o", ls="", color=c, ms=7) for c in (BLUE, AQUA, "#8a8a8a")] + [
-        Line2D([], [], marker="s", ls="", color=ORANGE, ms=7)]
-    fig.legend(h, ["plus grand réseau", "2e réseau", "petits îlots coupés", "relais sur un pont"],
-               loc="lower center", ncol=4, frameon=False, fontsize=10)
+        Line2D([], [], marker="s", ls="", color=ORANGE, ms=7), Line2D([], [], marker="D", ls="", color=INK, ms=5)]
+    fig.legend(h, ["plus grand réseau", "2e réseau", "petits îlots coupés", "relais sur un pont",
+                   "vieux téléphone posé après l'alerte"],
+               loc="lower center", ncol=5, frameon=False, fontsize=9)
     fig.suptitle("Qui peut joindre qui, de proche en proche (couleur = même réseau)", x=0.02, ha="left", fontsize=13)
     fig.tight_layout(rect=(0, 0.05, 1, 0.97))
     fig.savefig(os.path.join(D, "4-ilots-ponts.png"))
@@ -224,15 +230,19 @@ def chart_islands():
 
 def chart_delivery():
     sc = R["scenarios"]
-    keys = [("today", "Appli de départ", "#c9c9c9"), ("near", "+ annonces de quartier", ORANGE),
-            ("all", "Toutes les corrections", BLUE)]
+    keys = [("today", "Appli de départ", "#c9c9c9"), ("all", "1re version des corrections", ORANGE),
+            ("v5", "Après les deux tours", BLUE), ("v5_6h", "… livrés dans les 6 h", AQUA)]
+    sc = dict(R.get("paired") or sc)  # mêmes 2 000 messages pour les trois versions
+    v = sc["v5"]
+    sc["v5_6h"] = {"dm_street": v["dm_street"], "dm_quarter": v["dm_quarter_6h"],
+                   "dm_town": v["dm_town_6h"], "dm_far": v["dm_far_6h"]}
     cats = [("dm_street", "dans sa rue\n(< 150 m)"), ("dm_quarter", "dans le quartier\n(150-600 m)"),
             ("dm_town", "en ville\n(0,6-1,5 km)"), ("dm_far", "à l'autre bout\n(> 1,5 km)")]
     fig, ax = plt.subplots(figsize=(9, 4.4), dpi=150)
-    w = 0.26
+    w = 0.2
     for j, (k, lab, col) in enumerate(keys):
         vals = [sc[k][c] or 0 for c, _ in cats]
-        xs = np.arange(len(cats)) + (j - 1) * w
+        xs = np.arange(len(cats)) + (j - 1.5) * w
         ax.bar(xs, vals, w - 0.03, color=col, label=lab)
         for x, v in zip(xs, vals):
             ax.text(x, v + 1.5, f"{int(v)} %", ha="center", fontsize=8, color=INK)
@@ -240,8 +250,8 @@ def chart_delivery():
     ax.set_ylim(0, 105)
     ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{int(v)} %"))
     ax.grid(axis="y", color=GRID, lw=0.6)
-    ax.legend(frameon=False, fontsize=9, loc="upper right")
-    ax.set_title("Messages privés qui arrivent, le soir où toute la ville est en ligne", loc="left", fontsize=12)
+    ax.legend(frameon=False, fontsize=8, loc="upper right", ncol=2)
+    ax.set_title("Messages privés qui arrivent (les mêmes 2 000 messages), le soir où toute la ville est en ligne", loc="left", fontsize=11)
     fig.tight_layout()
     fig.savefig(os.path.join(D, "5-prives.png"))
     plt.close(fig)

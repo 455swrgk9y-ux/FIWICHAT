@@ -785,7 +785,7 @@ def hop_ms2(cpu_v, radio_u, kind):
     return hop_delay_ms(cpu_v, radio_u, kind)
 
 
-def deliveries2(net, L, plan, samples=600, seed=9):
+def deliveries2(net, L, plan, samples=600, seed=9, pairs=None):
     rng = random.Random(seed)
     n = len(net.adj)
     radio = np.maximum(L["radio"], L["wifi"])
@@ -801,9 +801,13 @@ def deliveries2(net, L, plan, samples=600, seed=9):
     tree = cKDTree(xy)
     out = []
     comp = components(net) if plan.geo else None
-    for _ in range(samples):
-        s = rng.randrange(net.people)
-        r = pick_recipient(net, tree, xy, s, rng)
+    todo = pairs if pairs is not None else [None] * samples
+    for pr in todo:
+        if pr is None:
+            s = rng.randrange(net.people)
+            r = pick_recipient(net, tree, xy, s, rng)
+        else:
+            s, r = pr
         if r == s:
             continue
         tries = 1
