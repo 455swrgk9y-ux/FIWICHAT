@@ -88,7 +88,7 @@ void main() {
     },
   );
 
-  test('message privé reçu avant la clé de l\'expéditeur : l\'accusé part quand même', () async {
+  test('message privé reçu avant la clé de l\'expéditeur : l\'accusé part tout de suite (clé de secours)', () async {
     final net = SimNet();
     for (final n in ['A', 'B']) {
       net.add(n);
@@ -101,11 +101,9 @@ void main() {
     net.nodes['A']!.send(net.id('B'), 'coucou');
     await net.settle();
     expect(net.texts('B', net.id('A')), ['coucou']);
+    // L'accusé part avec la clé de secours tirée de l'identité de A :
+    // pas besoin d'attendre sa prochaine annonce.
     final mine = net.nodes['A']!.conversations[net.id('B')]!.single;
-    expect(mine.delivered, isFalse);
-    // L'annonce suivante de A arrive : l'accusé part.
-    net.nodes['A']!.rename('A');
-    await net.settle();
     expect(mine.delivered, isTrue);
     net.stop();
   });

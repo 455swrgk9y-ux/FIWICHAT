@@ -58,6 +58,43 @@ void main() {
     net.stop();
   });
 
+  test('pas de chemin : le message attend chez un relais et part quand le pont revient', () async {
+    final net = SimNet();
+    // Deux rives : g0..g5 (zone 0:0 à 2:0) et d0..d5 (zone 3:0 à 5:0), reliées
+    // par le « pont » g5 - d0, coupé au début.
+    final g = [for (var i = 0; i < 6; i++) 'g$i'], d = [for (var i = 0; i < 6; i++) 'd$i'];
+    for (var i = 0; i < 6; i++) {
+      net.add(g[i]).setZone('${i ~/ 2}:0');
+      net.add(d[i]).setZone('${3 + i ~/ 2}:0');
+      if (i > 0) {
+        net.link(g[i - 1], g[i], kind: 'proche');
+        net.link(d[i - 1], d[i], kind: 'proche');
+      }
+    }
+    net.link('g5', 'd0', kind: 'proche');
+    final a = net.nodes['g0']!, b = net.nodes['d5']!;
+    for (var i = 0; i < 120 && a.zoneDist('5:0') == null; i++) {
+      await Future.delayed(const Duration(milliseconds: 500));
+    }
+    expect(a.zoneDist('5:0'), isNotNull);
+    net.cut('g5', 'd0', kind: 'proche'); // le pont tombe
+    // g5 garde un moment son ancienne idée de la rive d'en face (150 s) :
+    // a connaît b d'avant (sa zone), mais pas sa clé du jour : clé de secours.
+    a.people[b.myId] = Person(b.myId, 'Bob')..zone = '5:0';
+    a.send(b.myId, 'tu me reçois de l\'autre rive ?');
+    await Future.delayed(const Duration(seconds: 2));
+    expect(net.texts('d5', a.myId), isEmpty);
+    expect(net.nodes['g5']!.geoPocketSize, greaterThan(0));
+    // Le pont revient : g5 passe le message à d0, qui est plus près.
+    net.link('g5', 'd0', kind: 'proche', tag: '2');
+    for (var i = 0; i < 40; i++) {
+      await Future.delayed(const Duration(milliseconds: 250));
+      if (net.texts('d5', a.myId).isNotEmpty) break;
+    }
+    expect(net.texts('d5', a.myId), contains('tu me reçois de l\'autre rive ?'));
+    net.stop();
+  });
+
   test('salon : il s\'arrête quand il a touché ~500 personnes', () {
     final node = MeshNode(me: Identity.generate(), myName: 'moi');
     expect(node.salonHops(), kMaxHops); // peu de monde : tout le quartier
