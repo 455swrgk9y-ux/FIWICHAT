@@ -155,6 +155,12 @@ class AppServices {
       const Duration(seconds: 5),
       (_) => _watchRadios(),
     );
+    // Boussole des quartiers : ma zone de 250 m, toutes les 5 min.
+    unawaited(_watchPosition());
+    _posTimer = Timer.periodic(
+      const Duration(minutes: 5),
+      (_) => _watchPosition(),
+    );
     try {
       // Android : garde FIWICHAT actif en arrière-plan pour recevoir et relayer.
       await _wifiChannel.invokeMethod('startKeepAlive');
@@ -182,9 +188,17 @@ class AppServices {
 
   void stopWatchingRadios() => _radioTimer?.cancel();
 
+  Timer? _posTimer;
+
+  Future<void> _watchPosition() async {
+    final p = await lastLocation();
+    if (p != null) mesh.setPosition(p.$1, p.$2);
+  }
+
   void dispose() {
     _life?.dispose();
     _radioTimer?.cancel();
+    _posTimer?.cancel();
   }
 
   /// Une notification par conversation (la nouvelle remplace l'ancienne).

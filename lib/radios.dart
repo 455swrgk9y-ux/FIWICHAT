@@ -77,6 +77,17 @@ class RadioStatus {
   int get hashCode => Object.hash(known, bluetoothOn, wifiOn, locationOn);
 }
 
+/// Dernière position connue (latitude, longitude), sans internet, ou null.
+Future<(double, double)?> lastLocation() async {
+  try {
+    final l = await _channel.invokeListMethod<double>('lastLocation');
+    if (l == null || l.length < 2) return null;
+    return (l[0], l[1]);
+  } catch (_) {
+    return null;
+  }
+}
+
 /// Ouvre l'écran Android pour allumer 'bluetooth', 'wifi' ou 'location'.
 Future<void> openRadioSettings(String which) async {
   try {

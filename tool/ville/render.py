@@ -149,11 +149,11 @@ def chart_growth():
     us = [r["users"] for r in g]
     fig, ax = plt.subplots(figsize=(9, 4.2), dpi=150)
     a = [100 * r["today"]["overloaded"] for r in g]
-    b = [100 * r["fixed"]["overloaded"] for r in g]
+    b = [100 * r["all"]["overloaded"] for r in g]
     ax.plot(us, a, "-o", color=ORANGE, lw=2, ms=6, mec="white", mew=1.5)
     ax.plot(us, b, "-o", color=BLUE, lw=2, ms=6, mec="white", mew=1.5)
-    ax.text(us[-1], a[-1] + 3, "appli actuelle", color=INK, ha="right", fontsize=10)
-    ax.text(us[-1], b[-1] + 3, "avec « annonces de quartier »", color=INK, ha="right", fontsize=10)
+    ax.text(us[-1], a[-1] + 3, "appli de départ", color=INK, ha="right", fontsize=10)
+    ax.text(us[-1], b[-1] + 3, "avec toutes les corrections", color=INK, ha="right", fontsize=10)
     ax.set_ylim(0, 70)
     ax.set_xlim(0, us[-1] * 1.03)
     ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: fr(v)))
@@ -168,9 +168,9 @@ def chart_growth():
 
 def chart_maps():
     fig, axs = plt.subplots(1, 2, figsize=(13, 6.6), dpi=130)
-    nodes = d["net0_nodes"]
     cols = ["#f3d7c8", "#f4a06f", "#c4400a"]
-    for ax, rho, title in ((axs[0], d["rho0"], "Appli actuelle"), (axs[1], d["rho1"], "Avec « annonces de quartier »")):
+    for ax, rho, nodes, title in ((axs[0], d["rho0"], d["net0_nodes"], "Appli de départ"),
+                                  (axs[1], d["rho4"], d["net4_nodes"], "Avec toutes les corrections")):
         base_map(ax)
         ax.scatter(xy[:, 0], xy[:, 1], s=0.3, c="#e2e2e2", lw=0, zorder=2)
         p = xy[nodes]
@@ -191,8 +191,8 @@ def chart_maps():
 def chart_islands():
     fig, axs = plt.subplots(1, 2, figsize=(13, 6.6), dpi=130)
     for ax, comp, nodes, title, relays in (
-        (axs[0], d["comp0"], d["net0_nodes"], "Sans relais sur les ponts", []),
-        (axs[1], d["comp2"], d["net2_nodes"], "Avec 5 vieux téléphones branchés sur chaque pont", d["relays"]),
+        (axs[0], d["comp0"], d["net0_nodes"], "Sans rien faire", []),
+        (axs[1], d["comp4"], d["net4_nodes"], "Box partagées + 5 vieux téléphones sur chaque pont", d["relays"]),
     ):
         base_map(ax)
         comp = comp[: len(nodes)]
@@ -222,7 +222,33 @@ def chart_islands():
     plt.close(fig)
 
 
+def chart_delivery():
+    sc = R["scenarios"]
+    keys = [("today", "Appli de départ", "#c9c9c9"), ("near", "+ annonces de quartier", ORANGE),
+            ("all", "Toutes les corrections", BLUE)]
+    cats = [("dm_street", "dans sa rue\n(< 150 m)"), ("dm_quarter", "dans le quartier\n(150-600 m)"),
+            ("dm_town", "en ville\n(0,6-1,5 km)"), ("dm_far", "à l'autre bout\n(> 1,5 km)")]
+    fig, ax = plt.subplots(figsize=(9, 4.4), dpi=150)
+    w = 0.26
+    for j, (k, lab, col) in enumerate(keys):
+        vals = [sc[k][c] or 0 for c, _ in cats]
+        xs = np.arange(len(cats)) + (j - 1) * w
+        ax.bar(xs, vals, w - 0.03, color=col, label=lab)
+        for x, v in zip(xs, vals):
+            ax.text(x, v + 1.5, f"{int(v)} %", ha="center", fontsize=8, color=INK)
+    ax.set_xticks(np.arange(len(cats)), [c for _, c in cats])
+    ax.set_ylim(0, 105)
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{int(v)} %"))
+    ax.grid(axis="y", color=GRID, lw=0.6)
+    ax.legend(frameon=False, fontsize=9, loc="upper right")
+    ax.set_title("Messages privés qui arrivent, le soir où toute la ville est en ligne", loc="left", fontsize=12)
+    fig.tight_layout()
+    fig.savefig(os.path.join(D, "5-prives.png"))
+    plt.close(fig)
+
+
 if __name__ == "__main__":
+    chart_delivery()
     chart_adoption()
     chart_growth()
     chart_maps()

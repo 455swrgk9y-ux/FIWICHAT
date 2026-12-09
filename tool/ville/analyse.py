@@ -15,10 +15,11 @@ sys.path.insert(0, os.path.dirname(__file__))
 import city as C  # noqa: E402
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/ville"
-os.makedirs(OUT, exist_ok=True)
+K = int(os.environ.get("VILLE_K", "200"))
 
-TODAY = C.Traffic()
-FIXED = C.Traffic(ann_ttl=4, far_ann_every=300.0)
+TODAY = C.Plan()
+NEAR = C.Plan(ann_near_ttl=4, ann_mid_every=300)
+ALL = C.Plan(ann_near_ttl=4, ann_mid_every=300, geo=True, salon_auto=500, dm_adaptive=True)
 
 
 def bridge_relays():
@@ -30,72 +31,47 @@ def bridge_relays():
     return out
 
 
-def summarize(city, net, tr, label, samples=400):
+def summarize(net, plan, label):
     t0 = time.time()
-    L = C.load(net, tr, samples=samples)
-    n = len(net.adj)
+    L = C.load2(net, plan, k=K)
+    dl = C.deliveries2(net, L, plan, samples=900)
+    reach, sdelay, radius = C.salon2(net, L, plan, samples=150)
     comp = C.components(net)
-    sizes = np.bincount(comp)
-    rho = np.maximum(L["cpu"], L["radio"])
-    er = np.array(list(L["edge_rate"].values()) or [0])
-    dl = C.deliveries(net, L["cpu"], L["radio"], L["edge_rate"], tr, city, samples=900)
-    reach, reach0, sdelay = C.salon_reach(net, L["cpu"], L["radio"], L["edge_rate"], tr, samples=150)
-    street = [d for d in dl if d["dist"] < 150]
-    near = [d for d in dl if 150 <= d["dist"] < 600]
-    far = [d for d in dl if d["dist"] >= 1500]
-    pocket_rate = L["unique_rate"] * (2 / tr.dm_every) / (
-        2 / tr.dm_every + 1 / tr.grp_every + 1 / tr.ann_every
-    )
+    sizes = np.bincount(comp[: net.people])
 
-    def pct(x):
-        return round(100 * float(np.mean(x)), 1) if len(x) else None
+    def ok(lo, hi):
+        x = [d["ok"] for d in dl if lo <= d["dist"] < hi]
+        return round(100 * float(np.mean(x)), 0) if x else None
 
-    def med(x):
-        x = [v for v in x if v is not None]
-        return round(float(np.median(x)), 0) if x else None
-
-    def p90(x):
-        x = [v for v in x if v is not None]
-        return round(float(np.percentile(x, 90)), 0) if x else None
+    def med(lo, hi):
+        x = [d["delay_ms"] for d in dl if lo <= d["dist"] < hi and d["delay_ms"] is not None]
+        return round(float(np.median(x)) / 1000, 1) if x else None
 
     res = {
         "label": label,
-        "phones": n,
-        "guests": int(sum(len(v) for v in net.guests.values())),
-        "islands": int(len(sizes)),
-        "biggest_islands": [int(s) for s in sorted(sizes)[::-1][:4]],
-        "share_in_biggest": round(float(sizes.max() / n), 3),
-        "reach_16": round(L["reach"], 0),
-        "sends_per_msg": round(L["sends_per_flood"], 0),
-        "unique_per_s_median": round(float(np.median(L["unique_rate"])), 1),
-        "unique_per_s_p90": round(float(np.percentile(L["unique_rate"], 90)), 1),
-        "cpu_median": round(float(np.median(L["cpu"])), 2),
-        "cpu_p90": round(float(np.percentile(L["cpu"], 90)), 2),
+        "phones": int(net.people),
+        "share_in_biggest": round(float(sizes.max() / net.people), 3),
+        "overloaded": round(float((L["rho"] > 1).mean()), 3),
         "radio_median": round(float(np.median(L["radio"])), 2),
-        "radio_p90": round(float(np.percentile(L["radio"], 90)), 2),
-        "overloaded_share": round(float((rho > 1).mean()), 3),
-        "links_over_limit": round(float((er > C.LINK_LIMIT).mean()), 3),
-        "dm_ok_all": pct([d["ok"] for d in dl]),
-        "dm_ok_street": pct([d["ok"] for d in street]),
-        "dm_ok_near": pct([d["ok"] for d in near]),
-        "dm_ok_far": pct([d["ok"] for d in far]),
-        "dm_delay_med_ms": med([d["delay_ms"] for d in dl]),
-        "dm_delay_p90_ms": p90([d["delay_ms"] for d in dl]),
-        "salon_reach_med": int(np.median(reach)),
-        "salon_reach_nodrop_med": int(np.median(reach0)),
-        "salon_delay_med_ms": round(float(np.median(sdelay)), 0),
-        "salon_msgs_per_min": round(float(np.median(reach0)) * 60 / tr.grp_every, 1),
-        "pocket_seconds": round(300 / (L["reach"] * L["total_src"] / net.people * 2 / tr.dm_every), 0),
+        "cpu_median": round(float(np.median(L["cpu"])), 2),
+        "wifi_p99": round(float(np.percentile(L["wifi"], 99)), 2),
+        "salon_people": int(np.median(reach)),
+        "salon_radius_m": int(np.median(radius)),
+        "salon_delay_s": round(float(np.median(sdelay)) / 1000, 1),
+        "dm_street": ok(0, 150), "dm_street_s": med(0, 150),
+        "dm_quarter": ok(150, 600), "dm_quarter_s": med(150, 600),
+        "dm_town": ok(600, 1500), "dm_town_s": med(600, 1500),
+        "dm_far": ok(1500, 1e9), "dm_far_s": med(1500, 1e9),
         "secs": round(time.time() - t0, 1),
     }
-    print(json.dumps(res, ensure_ascii=False))
-    return res, L, dl
+    print(json.dumps(res, ensure_ascii=False), flush=True)
+    return res, L
 
 
 def main():
+    os.makedirs(OUT, exist_ok=True)
     city = C.make_city()
     ad = C.spread(city)
-    print("adoption finale", ad.curve[-1])
     active = np.isfinite(ad.t_adopt)
     results = {"city": {
         "inhabitants": int(len(city.pos)),
@@ -111,45 +87,48 @@ def main():
         h = next(h for h, k in ad.curve if k >= frac * users)
         results["adoption_" + str(int(frac * 100))] = round(h, 2)
 
+    n0 = C.build_net(city, active)
+    nbox = C.build_net(city, active, share=0.5)
+    nall = C.build_net(city, active, share=0.5, relays=bridge_relays())
     scen = {}
-    net0 = C.build_net(city, active)
-    scen["today"], L0, dl0 = summarize(city, net0, TODAY, "Aujourd'hui")
-    scen["fixed"], L1, dl1 = summarize(city, net0, FIXED, "Annonces de quartier")
-    net2 = C.build_net(city, active, relays=bridge_relays())
-    scen["fixed_bridges"], L2, dl2 = summarize(city, net2, FIXED, "Annonces de quartier + relais sur les ponts")
-    scen["today_bridges"], _, _ = summarize(city, net2, TODAY, "Aujourd'hui + relais sur les ponts")
+    scen["today"], L0 = summarize(n0, TODAY, "Appli de départ")
+    scen["near"], L1 = summarize(n0, NEAR, "+ annonces de quartier")
+    scen["box"], _ = summarize(nbox, NEAR, "+ box partagées avec les voisins")
+    scen["compass"], _ = summarize(nbox, ALL, "+ boussole des quartiers, salon et privés à la bonne portée")
+    scen["all"], L4 = summarize(nall, ALL, "+ relais sur les ponts (tout)")
     results["scenarios"] = scen
 
-    # Charge selon le nombre d'utilisateurs (soirée où tous sont en ligne).
+    # Box partagées : plus ou moins de box ouvertes aux voisins.
+    boxes = []
+    for share in (0.0, 0.25, 0.5, 0.8):
+        net = C.build_net(city, active, share=share)
+        L = C.load2(net, NEAR, k=K // 2)
+        r, _, rad = C.salon2(net, L, NEAR, samples=80)
+        boxes.append({"share": share, "radio_median": round(float(np.median(L["radio"])), 2),
+                      "overloaded": round(float((L["rho"] > 1).mean()), 3),
+                      "reach16": int(np.median(r)), "radius16_m": int(np.median(rad))})
+        print("box", boxes[-1], flush=True)
+    results["boxes"] = boxes
+
     growth = []
     for target in (500, 2000, 5000, 10000, 20000, users):
         h = next(h for h, k in ad.curve if k >= min(target, users))
         act = ad.t_adopt <= h + 1e-9
-        net = C.build_net(city, act)
         row = {"users": int(act.sum())}
-        for key, tr in (("today", TODAY), ("fixed", FIXED)):
-            L = C.load(net, tr, samples=250)
-            rho = np.maximum(L["cpu"], L["radio"])
-            row[key] = {
-                "overloaded": round(float((rho > 1).mean()), 3),
-                "radio_median": round(float(np.median(L["radio"])), 2),
-                "cpu_median": round(float(np.median(L["cpu"])), 2),
-                "reach": round(L["reach"], 0),
-            }
-        print("croissance", row)
+        for key, plan, share, rel in (("today", TODAY, 0, ()), ("all", ALL, 0.5, bridge_relays())):
+            net = C.build_net(city, act, share=share, relays=rel)
+            L = C.load2(net, plan, k=K // 2)
+            row[key] = {"overloaded": round(float((L["rho"] > 1).mean()), 3)}
+        print("croissance", row, flush=True)
         growth.append(row)
     results["growth"] = growth
     json.dump(results, open(os.path.join(OUT, "resultats.json"), "w"), ensure_ascii=False, indent=1)
-    xy = city.pos[:, :2]
     pickle.dump({
-        "xy": xy, "phone": city.phone, "t_adopt": ad.t_adopt, "first": ad.first,
+        "xy": city.pos[:, :2], "phone": city.phone, "t_adopt": ad.t_adopt, "first": ad.first,
         "frames": [(h, np.where(f)[0]) for h, f in ad.frames],
-        "net0_nodes": net0.nodes, "rho0": np.maximum(L0["cpu"], L0["radio"]),
-        "rho1": np.maximum(L1["cpu"], L1["radio"]),
-        "net2_nodes": net2.nodes, "rho2": np.maximum(L2["cpu"], L2["radio"]),
-        "comp0": C.components(net0), "comp2": C.components(net2),
-        "edges0": [(a, b) for a in range(len(net0.adj)) for b in net0.adj[a] if a < b],
-        "dl0": dl0, "dl1": dl1, "dl2": dl2,
+        "net0_nodes": n0.nodes, "rho0": L0["rho"][: n0.people],
+        "net4_nodes": nall.nodes, "rho4": L4["rho"][: nall.people],
+        "comp0": C.components(n0), "comp4": C.components(nall),
         "relays": bridge_relays(),
     }, open(os.path.join(OUT, "data.pkl"), "wb"))
 

@@ -156,6 +156,8 @@ Map<String, String> sealPrivate({
   String? mid,
   String? ack,
   Map<String, dynamic>? media,
+  String? zone,
+  bool withKey = false,
 }) {
   final sig = me.sign(dmFields(me.id, recipientId, mid, text, ack, ts, media));
   final body = {
@@ -167,6 +169,12 @@ Map<String, String> sealPrivate({
     'ack': ack,
     'ts': ts,
     if (media != null) 'm': media,
+    // Ma zone (boussole des quartiers) : pour que la réponse sache où aller.
+    // Dans la boîte chiffrée, seul le destinataire la voit.
+    if (zone != null) 'z': zone,
+    // Ma clé de chiffrement : la personne loin, qui n'a jamais reçu mon
+    // annonce, peut quand même me répondre (accusé de réception).
+    if (withKey) 'x': me.encId,
     'sig': sig,
   };
   final ephemeral = PrivateKey.generate();
@@ -192,6 +200,8 @@ class OpenedPrivate {
     this.mid,
     this.ack, [
     this.media,
+    this.zone,
+    this.encKey,
   ]);
   final String fromId, fromName;
   final String? text, mid, ack;
@@ -199,6 +209,12 @@ class OpenedPrivate {
 
   /// Description d'une photo/vidéo jointe (non vérifiée ici), ou null.
   final Object? media;
+
+  /// Zone de l'expéditeur (boussole des quartiers), ou null.
+  final String? zone;
+
+  /// Clé de chiffrement de l'expéditeur (s'il l'a jointe), ou null.
+  final String? encKey;
 }
 
 /// Essaie d'ouvrir un message privé. Renvoie null s'il n'est pas pour moi,
@@ -241,6 +257,8 @@ OpenedPrivate? openPrivate(Identity me, String e, String c) {
       mid,
       ack,
       media,
+      b['z'] is String && (b['z'] as String).length <= 24 ? b['z'] as String : null,
+      b['x'] is String && (b['x'] as String).length <= 64 ? b['x'] as String : null,
     );
   } catch (_) {
     return null;
