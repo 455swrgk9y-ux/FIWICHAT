@@ -86,7 +86,42 @@
   function concat(a, b) { var r = new Uint8Array(a.length + b.length); r.set(a); r.set(b, a.length); return r; }
   function rid() { return Array.from(nacl.randomBytes(12), function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); }
   function tag(id) { try { return Array.from(unb64(id).subarray(0, 3), function (x) { return ('0' + x.toString(16)).slice(-2); }).join('').toUpperCase(); } catch (e) { return '??????'; } }
-  function norm(n) { return String(n || '').trim().toLowerCase(); }
+  // Pseudos : sans caractères invisibles ni texte retourné, et deux pseudos
+  // qui se ressemblent (lettres cyrilliques sosies, accents...) comptent
+  // comme le même (même règle que l'appli).
+  var INVIS = /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFB]/g;
+  var SPACES = /[\s\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+/g, BIDI = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g;
+  function cleanName(n) { return String(n == null ? '' : n).replace(INVIS, '').replace(SPACES, ' ').trim().slice(0, 40) || '?'; }
+  function cleanText(t) { return String(t).replace(BIDI, ''); }
+  var SOSIES = { 'а': 'a', 'в': 'b', 'е': 'e', 'ё': 'e', 'к': 'k', 'м': 'm', 'н': 'h', 'о': 'o', 'р': 'p', 'с': 'c', 'т': 't', 'у': 'y', 'х': 'x', 'ѕ': 's', 'і': 'i', 'ї': 'i', 'ј': 'j', 'ԁ': 'd', 'ɡ': 'g', 'һ': 'h', 'ӏ': 'l',
+    'α': 'a', 'β': 'b', 'ε': 'e', 'η': 'n', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'γ': 'y', 'ω': 'w',
+    '0': 'o', '1': 'l', '|': 'l', '3': 'e', '5': 's', '@': 'a', '$': 's', 'à': 'a', 'á': 'a', 'â': 'a', 'ä': 'a', 'ã': 'a', 'å': 'a', 'ç': 'c',
+    'è': 'e', 'é': 'e', 'ê': 'e', 'ë': 'e', 'ì': 'i', 'í': 'i', 'î': 'i', 'ï': 'i', 'ñ': 'n', 'ò': 'o', 'ó': 'o', 'ô': 'o', 'ö': 'o', 'õ': 'o',
+    'ù': 'u', 'ú': 'u', 'û': 'u', 'ü': 'u', 'ý': 'y', 'ÿ': 'y', 'ı': 'i' };
+  function norm(n) {
+    var s = cleanName(n).toLowerCase(), out = '';
+    for (var ch of s) {
+      var c = ch.codePointAt(0);
+      if (c >= 0xFF01 && c <= 0xFF5E) ch = String.fromCodePoint(c - 0xFEE0).toLowerCase();
+      if (ch === ' ' || ch === '_' || ch === '-' || ch === '.') continue;
+      out += Object.prototype.hasOwnProperty.call(SOSIES, ch) ? SOSIES[ch] : ch;
+    }
+    return out.replace(/rn/g, 'm').replace(/vv/g, 'w');
+  }
+  var MAX_FUTURE = 24 * 3600 * 1000; // message « venu du futur » : refusé
+  function badTime(ts) { return typeof ts !== 'number' || Date.now() - ts > MAX_AGE || ts - Date.now() > MAX_FUTURE; }
+  // Identifiant de fichier : jamais de « / » ni de « . ».
+  function validFid(f) { return typeof f === 'string' && /^[A-Za-z0-9_-]{1,40}={0,2}$/.test(f) && f.length <= 40; }
+  // Type de photo / vidéo / son : jamais de page web ni de SVG (qui
+  // pourraient contenir du code et voler la clé de l'invité).
+  function validMime(kind, t) {
+    if (typeof t !== 'string' || t.length > 40 || !/^(image|video|audio)\/[a-z0-9.+-]{1,30}$/.test(t)) return false;
+    if (/svg|xml|html/.test(t)) return false;
+    if (kind === 'photo') return t.indexOf('image/') === 0;
+    if (kind === 'video') return t.indexOf('video/') === 0;
+    return kind === 'audio' && (t.indexOf('audio/') === 0 || t.indexOf('video/') === 0);
+  }
+  function safeMime(kind, t) { t = String(t || '').toLowerCase().split(';')[0].trim(); return validMime(kind, t) ? t : (kind === 'photo' ? 'image/jpeg' : kind === 'video' ? 'video/mp4' : 'audio/mp4'); }
   function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
 
   // ---- Identité (clé gardée dans ce navigateur) ----
@@ -145,7 +180,8 @@
   }
 
   // ---- État ----
-  var people = {}, convos = {}, unread = {}, seen = new Set(), openConvo = null, ws = null, title = document.title;
+  // Tables sans « prototype » : un identifiant piégé (« __proto__ ») ne peut rien casser.
+  var people = Object.create(null), convos = Object.create(null), unread = Object.create(null), seen = new Set(), openConvo = null, ws = null, title = document.title;
   convos[GROUP] = [];
   function markSeen(id) { if (seen.has(id)) return false; seen.add(id); if (seen.size > 5000) seen.delete(seen.values().next().value); return true; }
   function addMsg(convo, m) {
@@ -159,14 +195,15 @@
 
   // ---- Photos et vidéos (même format que l'appli : chiffrées, en morceaux de 9 Ko) ----
   var CHUNK = 9000, MAX_CHUNKS = 1000, MAX_MEDIA = CHUNK * MAX_CHUNKS - 64;
-  var files = {}; // fid -> { meta, chunks: {}, got, url, box: [morceaux] , last, asks }
+  var files = Object.create(null); // fid -> { meta, chunks: {}, got, url, box: [morceaux] , last, asks }
   var buffered = 0;
   function chunkHash(u8) { return b64(nacl.hash(u8).subarray(0, 6)); }
   function urlId(u8) { return b64(u8).replace(/\+/g, '-').replace(/\//g, '_'); }
   function validMeta(m) {
     if (!m || typeof m !== 'object') return false;
-    if (typeof m.f !== 'string' || !m.f || m.f.length > 40) return false;
+    if (!validFid(m.f)) return false;
     if (m.k !== 'photo' && m.k !== 'video' && m.k !== 'audio') return false;
+    if (!validMime(m.k, m.t)) return false;
     if (m.ms != null && (!Number.isInteger(m.ms) || m.ms < 0 || m.ms > 3600000)) return false;
     if (typeof m.t !== 'string' || !Number.isInteger(m.s) || !Number.isInteger(m.n)) return false;
     if (m.n < 1 || m.n > MAX_CHUNKS || m.s < 0 || m.s > MAX_MEDIA) return false;
@@ -183,7 +220,7 @@
     tryAssemble(meta.f);
   }
   function onChunk(p) {
-    if (typeof p.f !== 'string' || !Number.isInteger(p.i) || typeof p.d !== 'string') return;
+    if (!validFid(p.f) || !Number.isInteger(p.i) || p.i < 0 || p.i >= MAX_CHUNKS || typeof p.d !== 'string') return;
     var f = fileOf(p.f); if (f.url || f.chunks[p.i]) return;
     var d; try { d = unb64(p.d); } catch (e) { return; }
     if (!d.length || d.length > CHUNK) return;
@@ -239,6 +276,7 @@
     img.src = url;
   }
   function sendMedia(convo, plain, kind, mime, caption, ms) {
+    mime = safeMime(kind, mime);
     if (plain.length > MAX_MEDIA) { alert('Trop lourd : 8 Mo maximum. Choisis une vidéo plus courte.'); return; }
     var key = nacl.randomBytes(32), no = nacl.randomBytes(24), box = nacl.secretbox(plain, no, key), chunks = [];
     for (var i = 0; i < box.length; i += CHUNK) chunks.push(box.subarray(i, Math.min(i + CHUNK, box.length)));
@@ -284,13 +322,13 @@
       var pe = people[p.src] = people[p.src] || { id: p.src, annTs: 0 };
       if (p.ts < (pe.annTs || 0)) return; // vieille annonce rejouée
       var back = !online(pe) || pe.x !== p.x;
-      pe.annTs = p.ts; pe.name = p.name; pe.x = p.x; pe.guest = !!p.guest; pe.seen = Date.now();
+      pe.annTs = p.ts; pe.name = cleanName(p.name); pe.x = p.x; pe.guest = !!p.guest; pe.seen = Date.now();
       pe.z = validZone(p.z) || pe.z; pe.h = typeof p.h === 'number' ? p.h : 99;
       if (p.h === 0 && !p.guest && validZone(p.z)) hostZone = p.z; // le téléphone hôte
       render();
       if (back) resendTo(p.src); // il revient : on renvoie ce qu'il n'a pas reçu
     } else if (p.t === 'grp' && typeof p.src === 'string') {
-      if (typeof p.text !== 'string' || p.text.length > MAX_TEXT || Date.now() - p.ts > MAX_AGE) return;
+      if (typeof p.text !== 'string' || p.text.length > MAX_TEXT || badTime(p.ts)) return;
       if (p.m != null && !validMeta(p.m)) return;
       if (!verify(p.src, grpFields(p), p.sig)) { seen.delete(p.id); return; } // faux expéditeur ou texte modifié
       if (convos[GROUP].some(function (x) { return x.mid === p.id; })) return; // déjà là
@@ -299,13 +337,14 @@
         if (p.bf === 1 && !p.m) addMsg(GROUP, { from: myId, name: p.name, text: p.text, ts: p.ts, mine: true, mid: p.id });
         return;
       }
-      people[p.src] = people[p.src] || { id: p.src, name: p.name }; people[p.src].seen = Date.now();
+      people[p.src] = people[p.src] || { id: p.src, name: cleanName(p.name) }; people[p.src].seen = Date.now();
       if (p.m) expect(p.m);
-      addMsg(GROUP, { from: p.src, name: p.name, text: p.text, ts: p.ts, media: p.m || null, mid: p.id });
+      addMsg(GROUP, { from: p.src, name: cleanName(p.name), text: p.text, ts: p.ts, media: p.m || null, mid: p.id });
     } else if (p.t === 'dm') {
       var m = unseal(p.e, p.c);
       if (!m) return; // pas pour moi : le téléphone hôte s'occupe du relais
-      if (Date.now() - m.ts > MAX_AGE) return;
+      if (badTime(m.ts)) return;
+      m.name = cleanName(m.name);
       people[m.from] = people[m.from] || { id: m.from, name: m.name }; people[m.from].seen = Date.now();
       if (m.z) people[m.from].z = m.z;
       if (m.x && !people[m.from].x) people[m.from].x = m.x;
@@ -382,7 +421,7 @@
     if (!msgs.length) { box.innerHTML = '<div class="empty">Aucun message. Dis bonjour !</div>'; return; }
     box.innerHTML = msgs.map(function (m) {
       return '<div class="m' + (m.mine ? ' me' : '') + '">' + (openConvo === GROUP && !m.mine ? '<div class="who">' + esc(m.name) + ' #' + tag(m.from) + '</div>' : '') +
-        (m.media ? mediaHtml(m) : '') + (m.text ? esc(m.text) : '') + '<div class="time">' + hhmm(m.ts) + (m.failed ? ' · non envoyé' : (m.delivered ? ' · ✓ reçu' : '')) + '</div></div>';
+        (m.media ? mediaHtml(m) : '') + (m.text ? esc(cleanText(m.text)) : '') + '<div class="time">' + hhmm(m.ts) + (m.failed ? ' · non envoyé' : (m.delivered ? ' · ✓ reçu' : '')) + '</div></div>';
     }).join('');
     if (atBottom || msgs[msgs.length - 1].mine) box.scrollTop = box.scrollHeight;
   }
@@ -439,7 +478,7 @@
   };
   $('back').onclick = function () { openConvo = null; show('home'); render(); };
   $('f').onsubmit = function (e) { e.preventDefault(); var t = $('text').value.trim(); if (!t) return; $('text').value = ''; sendText(openConvo, t); };
-  function begin() { var n = $('name').value.trim(); if (!n) return; myName = n; store('fiwi_name', n); $('me').textContent = '· invité · ' + n + ' #' + tag(myId); show('home'); render(); connect(); setInterval(function () { announce(); render(); }, 15000); }
+  function begin() { var raw = $('name').value.trim(); if (!raw) return; var n = cleanName(raw); myName = n; store('fiwi_name', n); $('me').textContent = '· invité · ' + n + ' #' + tag(myId); show('home'); render(); connect(); setInterval(function () { announce(); render(); }, 15000); }
   $('go').onclick = begin;
   $('name').addEventListener('keydown', function (e) { if (e.key === 'Enter') begin(); });
   $('name').value = myName;

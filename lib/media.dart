@@ -17,6 +17,8 @@ import 'dart:typed_data';
 
 import 'package:pinenacl/tweetnacl.dart';
 
+import 'safety.dart';
+
 const int kChunkBytes = 9000; // morceau chiffré : ~12 Ko une fois en texte
 const int kMaxChunks = 1000;
 const int kMaxMediaBytes = kChunkBytes * kMaxChunks - 64; // ~8,5 Mo
@@ -116,11 +118,13 @@ class MediaMeta {
     if (j is! Map) return null;
     final fid = j['f'], kind = j['k'], mime = j['t'], size = j['s'], n = j['n'];
     final key = j['key'], nonce = j['no'], hs = j['hs'];
-    if (fid is! String || fid.isEmpty || fid.length > 40) return null;
+    // Identifiant sans '/' ni '.' : il sert de nom de fichier.
+    if (fid is! String || !validFid(fid)) return null;
     if (kind != 'photo' && kind != 'video' && kind != 'audio') return null;
     final ms = j['ms'];
     if (ms != null && (ms is! int || ms < 0 || ms > 3600000)) return null;
-    if (mime is! String || mime.length > 40) return null;
+    // Jamais de page web ou de SVG déguisés en photo.
+    if (mime is! String || !validMime(kind as String, mime)) return null;
     if (size is! int || n is! int || n < 1 || n > kMaxChunks) return null;
     if (size < 0 || size > kMaxMediaBytes) return null;
     if ((size + 16 + kChunkBytes - 1) ~/ kChunkBytes != n) return null;
@@ -137,7 +141,7 @@ class MediaMeta {
     }
     return MediaMeta(
       fid: fid,
-      kind: kind as String,
+      kind: kind,
       mime: mime,
       size: size,
       n: n,
@@ -277,7 +281,11 @@ class MediaStore {
 
   void stop() => _timer?.cancel();
 
-  String pathFor(MediaMeta m) => '${dir.path}/${m.fid}.${m.extension}';
+  /// Le fichier reste toujours DANS le dossier des photos (double contrôle).
+  String pathFor(MediaMeta m) {
+    if (!validFid(m.fid)) throw ArgumentError('identifiant de fichier refusé');
+    return '${dir.path}/${m.fid}.${m.extension}';
+  }
 
   bool isComplete(String fid) => _held.containsKey(fid);
 
@@ -296,7 +304,7 @@ class MediaStore {
   void forget(String fid) {
     _held.remove(fid);
     _drop(fid);
-    if (_cache?.$1 == fid) _cache = null;
+    if (_cache?.$1.startsWith('$fid|') ?? false) _cache = null;
   }
 
   /// Un message annonce ce fichier : on attend (ou on a déjà) ses morceaux.
@@ -304,8 +312,17 @@ class MediaStore {
     if (_held.containsKey(m.fid)) return;
     final path = pathFor(m);
     if (File(path).existsSync()) {
-      hold(m, path);
-      onComplete?.call(m.fid, path);
+      // Fichier déjà là : on vérifie d'abord que CE message le décrit
+      // vraiment (mêmes empreintes avec SA clé). Sinon quelqu'un qui a vu
+      // passer l'identifiant d'une photo privée pourrait se la faire
+      // renvoyer chiffrée avec sa propre clé.
+      unawaited(
+        _chunksOf(m, path).then((ok) {
+          if (ok == null || _held.containsKey(m.fid)) return;
+          hold(m, path);
+          onComplete?.call(m.fid, path);
+        }),
+      );
       return;
     }
     final inc = _incoming.putIfAbsent(m.fid, _Incoming.new);
@@ -327,8 +344,7 @@ class MediaStore {
 
   /// Un morceau reçu. Renvoie false s'il ne faut pas le relayer (doublon récent ou invalide).
   bool onChunk(String fid, int i, Uint8List data) {
-    if (fid.isEmpty || fid.length > 40 || i < 0 || i >= kMaxChunks)
-      return false;
+    if (!validFid(fid) || i < 0 || i >= kMaxChunks) return false;
     if (data.isEmpty || data.length > kChunkBytes) return false;
     final rk = '$fid:$i';
     final now = DateTime.now();
@@ -387,11 +403,18 @@ class MediaStore {
 
   Future<List<Uint8List>?> _chunksOf(MediaMeta m, String path) async {
     final c = _cache;
-    if (c != null && c.$1 == m.fid) return c.$2;
+    final ck = '${m.fid}|${m.key}|${m.nonce}';
+    if (c != null && c.$1 == ck) return c.$2;
     try {
       final plain = await File(path).readAsBytes();
       final chunks = await _bg(_reseal, (plain, m.key, m.nonce));
-      _cache = (m.fid, chunks);
+      // Les morceaux doivent avoir exactement les empreintes annoncées :
+      // jamais de fichier renvoyé avec une clé qui n'est pas la sienne.
+      if (chunks.length != m.n) return null;
+      for (var i = 0; i < chunks.length; i++) {
+        if (chunkHash(chunks[i]) != m.hashOf(i)) return null;
+      }
+      _cache = (ck, chunks);
       return chunks;
     } catch (_) {
       return null;

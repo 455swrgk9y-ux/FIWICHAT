@@ -356,19 +356,55 @@ class LanTransport {
     }
   }
 
+  /// Connexions entrantes ouvertes, par adresse (protection contre
+  /// quelqu'un qui ouvrirait des milliers de connexions pour tout bloquer).
+  final Map<String, int> _inbound = {};
+  static const int kMaxInboundPerIp = 6;
+  static const int kMaxInbound = 300;
+
   void _onSocket(Socket s) {
     final remote = s.remoteAddress;
-    utf8.decoder
-        .bind(s)
-        .transform(const LineSplitter())
-        .listen(
-          (line) {
-            _touch(remote);
-            mesh.receive(line, 'lan:${remote.address}');
-          },
-          onDone: s.destroy,
-          onError: (_) => s.destroy(),
-        );
+    final ip = remote.address;
+    final total = _inbound.values.fold<int>(0, (a, b) => a + b);
+    if ((_inbound[ip] ?? 0) >= kMaxInboundPerIp || total >= kMaxInbound) {
+      s.destroy();
+      return;
+    }
+    _inbound[ip] = (_inbound[ip] ?? 0) + 1;
+    var closed = false;
+    Timer? idle;
+    void close() {
+      if (closed) return;
+      closed = true;
+      idle?.cancel();
+      final left = (_inbound[ip] ?? 1) - 1;
+      if (left <= 0) {
+        _inbound.remove(ip);
+      } else {
+        _inbound[ip] = left;
+      }
+      s.destroy();
+    }
+
+    // Connexion muette pendant 3 minutes : fermée (le voisin la rouvre).
+    void arm() {
+      idle?.cancel();
+      idle = Timer(const Duration(minutes: 3), close);
+    }
+
+    arm();
+    // Une ligne trop longue (sans fin) ferait grossir la mémoire sans
+    // limite : au-delà de [kMaxLine] caractères, la connexion est coupée.
+    boundedLines(utf8.decoder.bind(s), kMaxLine).listen(
+      (line) {
+        arm();
+        _touch(remote);
+        mesh.receive(line, 'lan:$ip');
+      },
+      onDone: close,
+      onError: (_) => close(),
+      cancelOnError: true,
+    );
   }
 
   List<int> get _beacon => utf8.encode(
@@ -572,4 +608,31 @@ String intToIp(int n) =>
   final mask = (0xffffffff << (32 - pl)) & 0xffffffff;
   final start = n & mask;
   return (start, start | (~mask & 0xffffffff));
+}
+
+/// Longueur max d'une ligne reçue (un paquet fait au plus [kMaxFrame]).
+const int kMaxLine = 4 * kMaxFrame;
+
+/// Coupe un flux de texte en lignes, comme LineSplitter, mais avec une
+/// longueur maximale : une ligne trop longue arrête tout avec une erreur.
+Stream<String> boundedLines(Stream<String> input, int maxLine) async* {
+  final buf = StringBuffer();
+  await for (final chunk in input) {
+    var start = 0;
+    while (true) {
+      final nl = chunk.indexOf('\n', start);
+      if (nl < 0) break;
+      buf.write(chunk.substring(start, nl));
+      var line = buf.toString();
+      buf.clear();
+      if (line.endsWith('\r')) line = line.substring(0, line.length - 1);
+      if (line.length > maxLine)
+        throw const FormatException('ligne trop longue');
+      if (line.isNotEmpty) yield line;
+      start = nl + 1;
+    }
+    if (start < chunk.length) buf.write(chunk.substring(start));
+    if (buf.length > maxLine) throw const FormatException('ligne trop longue');
+  }
+  if (buf.isNotEmpty && buf.length <= maxLine) yield buf.toString();
 }

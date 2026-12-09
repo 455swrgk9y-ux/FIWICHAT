@@ -221,6 +221,15 @@ class MainActivity : FlutterActivity() {
                         openFile(call.argument<String>("path") ?: "", call.argument<String>("mime") ?: "*/*", share = true)
                     )
                     "installApk" -> result.success(installApk(call.argument<String>("path") ?: ""))
+                    "secureScreen" -> {
+                        // Code PIN choisi : ni capture d'écran, ni aperçu dans les applis récentes.
+                        if (call.argument<Boolean>("on") == true) {
+                            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                        } else {
+                            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                        }
+                        result.success(true)
+                    }
                     "openUrl" -> result.success(openUrl(call.argument<String>("url") ?: ""))
                     "openRadioSettings" -> result.success(openRadioSettings(call.argument<String>("which")))
                     "shareApk" -> shareApk(call.argument<String>("via"), result)

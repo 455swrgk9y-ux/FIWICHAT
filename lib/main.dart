@@ -16,6 +16,7 @@ import 'mesh.dart';
 import 'radios.dart';
 import 'settings.dart';
 import 'vault.dart';
+import 'safety.dart';
 import 'updates.dart';
 import 'voice.dart';
 import 'router.dart';
@@ -310,6 +311,8 @@ class AppServices {
               'Messages',
               importance: Importance.high,
               priority: Priority.high,
+              // Écran verrouillé : le contenu reste caché.
+              visibility: NotificationVisibility.private,
             ),
             iOS: DarwinNotificationDetails(),
           ),
@@ -631,7 +634,11 @@ class HomeScreen extends StatelessWidget {
                   ),
                   title: p.name,
                   subtitle:
-                      '${mesh.isDuplicate(p) ? '⚠ Même pseudo qu\'un autre · ' : ''}#${p.tag}${p.verified ? ' ✓ vérifié' : ''} · en ligne${p.guest ? ' · invité' : ''}',
+                      '${mesh.isImpostor(p)
+                          ? '⛔ Imitation ? Pas le contact que tu connais · '
+                          : mesh.isDuplicate(p)
+                          ? '⚠ Même pseudo qu\'un autre · '
+                          : ''}#${p.tag}${p.verified ? ' ✓ vérifié' : ''} · en ligne${p.guest ? ' · invité' : ''}',
                   convoTitle: '${p.name} #${p.tag}',
                   convo: p.id,
                   active: true,
@@ -808,6 +815,7 @@ class _UpdateBanner extends StatelessWidget {
 class _SmallGroupCard extends StatefulWidget {
   const _SmallGroupCard({required this.services});
   final AppServices services;
+
   /// Masqué jusqu'à cette heure (bouton « Plus tard »).
   static DateTime? hiddenUntil;
   @override
@@ -1584,6 +1592,20 @@ class _ChatScreenState extends State<ChatScreen> {
       body: SafeArea(
         child: Column(
           children: [
+            if (person != null && widget.mesh.isImpostor(person))
+              Container(
+                key: const Key('impostor-banner'),
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                color: scheme.errorContainer,
+                child: Text(
+                  '⛔ Attention : quelqu\'un que tu connais porte déjà ce pseudo, '
+                  'avec un autre code. Cette personne essaie peut-être de se '
+                  'faire passer pour lui ou elle. Vérifie le code #${person.tag} '
+                  'en face à face avant de lui faire confiance.',
+                  style: TextStyle(color: scheme.onErrorContainer),
+                ),
+              ),
             Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
@@ -1642,7 +1664,7 @@ class _ChatScreenState extends State<ChatScreen> {
                               children: [
                                 if (isGroup && !m.mine)
                                   Text(
-                                    '${m.fromName} #${shortTag(m.fromId)}',
+                                    '${widget.mesh.impostorWarning(m.fromId)}${cleanName(m.fromName)} #${shortTag(m.fromId)}',
                                     style: TextStyle(
                                       fontWeight: FontWeight.bold,
                                       color: scheme.primary,
@@ -1659,7 +1681,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                   ),
                                 if (m.text.isNotEmpty)
                                   Text(
-                                    m.text,
+                                    cleanText(m.text),
                                     style: const TextStyle(fontSize: 16),
                                   ),
                                 const SizedBox(height: 2),

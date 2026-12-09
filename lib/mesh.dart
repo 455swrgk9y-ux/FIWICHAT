@@ -19,6 +19,7 @@ import 'dart:typed_data';
 
 import 'crypto.dart';
 import 'media.dart';
+import 'safety.dart';
 import 'link_queue.dart' show isPrivateFrame;
 
 const String kGroupId = 'tous';
@@ -322,15 +323,16 @@ class MeshNode {
   /// parlé, ni les vérifiées, ni celles en ligne).
   void prunePeople() {
     if (people.length <= kMaxPeople) return;
-    final drop = people.values
-        .where(
-          (p) =>
-              !p.online &&
-              !p.verified &&
-              !(conversations[p.id]?.isNotEmpty ?? false),
-        )
-        .toList()
-      ..sort((a, b) => a.lastSeen.compareTo(b.lastSeen));
+    final drop =
+        people.values
+            .where(
+              (p) =>
+                  !p.online &&
+                  !p.verified &&
+                  !(conversations[p.id]?.isNotEmpty ?? false),
+            )
+            .toList()
+          ..sort((a, b) => a.lastSeen.compareTo(b.lastSeen));
     for (final p in drop.take(people.length - kMaxPeople)) {
       people.remove(p.id);
       _lastAnnounce.remove(p.id);
@@ -719,8 +721,7 @@ class MeshNode {
       return true;
     }
     final t = _myZones[gz];
-    return t != null &&
-        DateTime.now().difference(t) <= const Duration(days: 4);
+    return t != null && DateTime.now().difference(t) <= const Duration(days: 4);
   }
 
   String? _gpsZone;
@@ -747,10 +748,11 @@ class MeshNode {
       if (z != null) count[z] = (count[z] ?? 0) + 1;
     }
     if (count.isEmpty) return null;
-    return (count.entries.toList()
-          ..sort((a, b) => b.value != a.value
+    return (count.entries.toList()..sort(
+          (a, b) => b.value != a.value
               ? b.value.compareTo(a.value)
-              : a.key.compareTo(b.key)))
+              : a.key.compareTo(b.key),
+        ))
         .first
         .key;
   }
@@ -836,7 +838,8 @@ class MeshNode {
       if (v.isEmpty && (last == null || last.isEmpty)) continue;
       if (same && !refresh) continue;
       final at = _zvSentAt[l.key];
-      if (at != null && now.difference(at) < const Duration(milliseconds: 1500)) {
+      if (at != null &&
+          now.difference(at) < const Duration(milliseconds: 1500)) {
         later = true;
         continue;
       }
@@ -1242,7 +1245,9 @@ class MeshNode {
 
   String get myTag => shortTag(myId);
 
-  static String _norm(String n) => n.trim().toLowerCase();
+  /// Deux pseudos qui se RESSEMBLENT (majuscules, accents, lettres
+  /// cyrilliques sosies, caractères invisibles...) comptent comme le même.
+  static String _norm(String n) => nameSkeleton(n);
 
   /// Vrai si une autre personne (en ligne ou avec qui j'ai parlé) a ce pseudo.
   bool nameUsedByOther(String name, {String? exceptId}) => people.values.any(
@@ -1253,6 +1258,35 @@ class MeshNode {
   );
 
   /// Vrai si ce pseudo est porté par plusieurs personnes (moi compris).
+  /// Imitation probable : quelqu'un (pas vérifié) qui porte le même pseudo,
+  /// ou un pseudo qui lui ressemble, qu'une personne que je CONNAIS déjà
+  /// (vérifiée en face à face, ou avec qui j'ai déjà discuté) mais avec une
+  /// autre clé. Le vrai contact garde sa clé : l'imitateur ne peut pas la
+  /// voler, il ne peut que copier le pseudo.
+  bool isImpostor(Person p) {
+    if (p.verified) return false;
+    final n = _norm(p.name);
+    if (n.isEmpty) return false;
+    final pKnown = _known(p);
+    return people.values.any(
+      (o) =>
+          o.id != p.id &&
+          _norm(o.name) == n &&
+          (o.verified || (!pKnown && _known(o))),
+    );
+  }
+
+  /// Contact « connu » : vérifié, ou à qui j'ai déjà écrit moi-même (un
+  /// imitateur qui m'écrit ne devient pas connu pour autant).
+  bool _known(Person p) =>
+      p.verified || (conversations[p.id]?.any((m) => m.mine) ?? false);
+
+  /// Préfixe d'alerte pour les notifications ('' si rien à signaler).
+  String impostorWarning(String id) {
+    final p = people[id];
+    return p != null && isImpostor(p) ? '⛔ Imitation ? ' : '';
+  }
+
   bool isDuplicate(Person p) =>
       _norm(p.name) == _norm(myName) || nameUsedByOther(p.name, exceptId: p.id);
 
@@ -1508,7 +1542,15 @@ class MeshNode {
     final t = (tokens + now.difference(at).inMilliseconds * perMs)
         .clamp(0, burst)
         .toDouble();
-    if (_senderBuckets.length > 4000) _senderBuckets.clear();
+    // Trop de monde en mémoire : on oublie les plus anciens, pas tout le
+    // monde (sinon un tricheur aux milliers de fausses identités remettrait
+    // à zéro le frein de tous les autres).
+    if (_senderBuckets.length > 4000) {
+      final old = _senderBuckets.keys.take(1000).toList();
+      for (final k in old) {
+        _senderBuckets.remove(k);
+      }
+    }
     if (t < 1) {
       _senderBuckets[key] = (t, now);
       dropped++;
@@ -1591,15 +1633,18 @@ class MeshNode {
       return false;
     if (name.trim().isEmpty || name.length > 40) return false;
     if (!verifySig(src, annFields(p), p['sig'])) return _forged(p);
+    // Pseudo affiché sans caractères invisibles ni texte retourné.
+    final shown = cleanName(name);
+    if (shown.isEmpty) return false;
     if (src == myId) return true;
     if (!_allowSender(src, ann: true)) return _later(p);
-    final person = people.putIfAbsent(src, () => Person(src, name));
+    final person = people.putIfAbsent(src, () => Person(src, shown));
     // Une vieille annonce rejouée ne peut pas remettre un ancien pseudo.
     if (ts < person.lastAnnTs) return false;
     final wasAway = !person.online || person.encId != x;
     person
       ..lastAnnTs = ts
-      ..name = name
+      ..name = shown
       ..encId = x
       ..guest = p['guest'] == true
       ..hops = (p['h'] as num?)?.toInt() ?? 0
@@ -1714,7 +1759,10 @@ class MeshNode {
       if (frame == null) continue;
       if (links.isEmpty) break;
       if (frame.contains('"gz":')) {
-        _geoKeep((jsonDecode(frame) as Map<String, dynamic>)['id'] as String, frame);
+        _geoKeep(
+          (jsonDecode(frame) as Map<String, dynamic>)['id'] as String,
+          frame,
+        );
       }
       _flood(frame);
       _msgTries[m.mid!] = ((tried?.$1 ?? 0) + 1, now);
@@ -1737,7 +1785,8 @@ class MeshNode {
         id = p['id'];
     if (src is! String || name is! String || text is! String || ts is! int)
       return false;
-    if (text.length > kMaxText || _tooOld(ts)) return false;
+    // Trop vieux (rejeu) ou daté du futur (pour être rejoué sans fin) : refusé.
+    if (text.length > kMaxText || _tooOld(ts) || tooNew(ts)) return false;
     final md = p['m'] == null ? null : MediaMeta.fromJson(p['m']);
     if (p['m'] != null && md == null) return false;
     if (!verifySig(src, grpFields(p), p['sig'])) return _forged(p);
@@ -1753,12 +1802,13 @@ class MeshNode {
     }
     // Effacé ici par l'utilisateur : on le fait suivre, sans le réafficher.
     if (_deleted.contains(id)) return true;
-    people.putIfAbsent(src, () => Person(src, name)).lastSeen = DateTime.now();
+    final shown = cleanName(name).isEmpty ? '?' : cleanName(name);
+    people.putIfAbsent(src, () => Person(src, shown)).lastSeen = DateTime.now();
     _addMessage(
       kGroupId,
       ChatMessage(
         fromId: src,
-        fromName: name,
+        fromName: shown,
         text: text,
         mid: id as String,
         media: md,
@@ -1773,7 +1823,7 @@ class MeshNode {
         IncomingNotice(
           kGroupId,
           'Salon général',
-          '$name #${shortTag(src)} : $body',
+          '${impostorWarning(src)}$shown #${shortTag(src)} : $body',
         ),
       );
     }
@@ -1796,10 +1846,13 @@ class MeshNode {
     if (opened == null)
       return true; // pas pour moi : je fais juste suivre, sans rien afficher.
     final convo = conversations[opened.fromId] ?? const <ChatMessage>[];
-    if (_tooOld(opened.ts)) return true;
+    if (_tooOld(opened.ts) || tooNew(opened.ts)) return true;
+    final fromName = cleanName(opened.fromName).isEmpty
+        ? '?'
+        : cleanName(opened.fromName);
     final person = people.putIfAbsent(
       opened.fromId,
-      () => Person(opened.fromId, opened.fromName),
+      () => Person(opened.fromId, fromName),
     );
     person.lastSeen = DateTime.now();
     final oz = _validZone(opened.zone);
@@ -1840,7 +1893,7 @@ class MeshNode {
       opened.fromId,
       ChatMessage(
         fromId: opened.fromId,
-        fromName: opened.fromName,
+        fromName: fromName,
         text: text,
         mid: opened.mid,
         media: md,
@@ -1853,7 +1906,7 @@ class MeshNode {
       _notice(
         IncomingNotice(
           opened.fromId,
-          '${opened.fromName} #${shortTag(opened.fromId)}',
+          '${impostorWarning(opened.fromId)}$fromName #${shortTag(opened.fromId)}',
           body,
         ),
       );
