@@ -14,6 +14,8 @@ import 'gps.dart';
 import 'guest_server.dart';
 import 'location.dart';
 import 'location_ui.dart';
+import 'lora_device.dart';
+import 'lora_screen.dart';
 import 'media.dart';
 import 'mesh.dart';
 import 'radios.dart';
@@ -81,6 +83,9 @@ class AppServices {
   final LanTransport lan;
   final NearbyTransport nearby;
   final GuestServer guests;
+
+  /// Boîtier LoRa (en option) : utilisé tout seul quand il est là.
+  late final LoraBox lora = LoraBox(mesh);
   final _notifs = FlutterLocalNotificationsPlugin();
   bool _notifsReady = false;
 
@@ -167,6 +172,11 @@ class AppServices {
     } catch (_) {}
     await _initNotifications();
     await nearby.start();
+    if (Platform.isAndroid) {
+      try {
+        await lora.start();
+      } catch (_) {}
+    }
     await _watchRadios();
     _radioTimer = Timer.periodic(
       const Duration(seconds: 5),
@@ -764,6 +774,8 @@ class _LinksBar extends StatelessWidget {
           chip(Icons.wifi, 'Wi-Fi', mesh.linkCount('wifi')),
           chip(Icons.bluetooth_searching, 'Proches', mesh.linkCount('proche')),
           chip(Icons.qr_code_2, 'Invités', mesh.linkCount('invite')),
+          if (mesh.linkCount('lora') > 0)
+            chip(Icons.settings_input_antenna, 'LoRa', mesh.linkCount('lora')),
           Icon(Icons.chevron_right, color: scheme.outline),
         ],
       ),
@@ -1160,6 +1172,7 @@ class ConnectionsScreen extends StatelessWidget {
                   on: true,
                   count: mesh.linkCount('invite'),
                 ),
+                LoraCard(box: services.lora),
                 const SizedBox(height: 8),
                 Card(
                   child: Padding(
@@ -1188,7 +1201,9 @@ class ConnectionsScreen extends StatelessWidget {
                           'déjà toutes celles qui marchent sans internet.\n\n'
                           'Pour aller beaucoup plus loin, il faut chaîner les téléphones : '
                           'chaque téléphone FIWICHAT relaie les messages des autres, donc '
-                          'plus il y a de monde, plus ça porte loin.',
+                          'plus il y a de monde, plus ça porte loin.\n\n'
+                          'Ou ajouter un petit boîtier radio LoRa (voir juste au-dessus) : '
+                          'plusieurs kilomètres d\'un coup.',
                           style: TextStyle(
                             color: Theme.of(context)
                                 .colorScheme

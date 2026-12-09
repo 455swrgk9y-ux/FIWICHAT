@@ -122,7 +122,7 @@ String zoneOf(double lat, double lon) {
 /// Une liaison vers un voisin (Wi-Fi local, Nearby, ou invité dans le navigateur).
 abstract class Link {
   String get key;
-  String get kind; // 'wifi', 'proche', 'invite'
+  String get kind; // 'wifi', 'proche', 'invite', 'lora'
   void send(String frame);
 }
 
@@ -1164,6 +1164,9 @@ class MeshNode {
 
   void _notePeer(String linkKey, String src) {
     if (src == myId || !links.containsKey(linkKey)) return;
+    // La radio LoRa parle à beaucoup de monde à la fois : ce n'est pas « une
+    // personne au bout du fil ».
+    if (links[linkKey]!.kind == 'lora') return;
     final old = _linkPeer[linkKey];
     _linkPeer[linkKey] = (src, DateTime.now());
     // Nouveau voisin direct : ma liste de voisins change, je la redonne.
@@ -1320,7 +1323,7 @@ class MeshNode {
     final prevNb = except == null ? null : _freshNb(except, now);
     for (final l in links.values.toList()) {
       if (l.key == except) continue;
-      if (bulk && _skipBulk(l, now)) continue;
+      if (bulk && (l.kind == 'lora' || _skipBulk(l, now))) continue;
       if (prune && _coveredBy(prev, prevNb, l, now)) {
         pruned++;
         continue;
@@ -1443,6 +1446,10 @@ class MeshNode {
         final f = jsonEncode(p);
         _geoKeep(id, f);
         _flood(f, except: fromLink, prune: p['bf'] != 1);
+      } else if (hops + 1 < kGeoHops) {
+        // Pas plus près ici… mais un boîtier LoRa porte à des kilomètres :
+        // le privé y passe quand même (c'est souvent le raccourci).
+        _toLora(p, hops, fromLink);
       }
       return;
     }
@@ -1453,6 +1460,19 @@ class MeshNode {
     if (hops + 1 < maxHops && p['r'] != 1) {
       p['h'] = hops + 1;
       _flood(jsonEncode(p), except: fromLink, prune: p['bf'] != 1);
+    }
+  }
+
+  void _toLora(Map<String, dynamic> p, int hops, String fromLink) {
+    final lora = links.values.where(
+      (l) => l.kind == 'lora' && l.key != fromLink,
+    );
+    if (lora.isEmpty) return;
+    final f = jsonEncode(Map.of(p)..['h'] = hops + 1);
+    for (final l in lora.toList()) {
+      try {
+        l.send(f);
+      } catch (_) {}
     }
   }
 

@@ -103,6 +103,30 @@ ordre et sans doublon. Les messages privés voyagent encore chiffrés : un tél�
 transporte un pour quelqu'un d'autre ne peut pas le lire et ne sait pas pour qui il est.
 Un téléphone qui passe d'un routeur à l'autre apporte ainsi les messages d'un groupe à l'autre.
 
+## Boîtier radio LoRa (en option)
+
+Un petit boîtier LoRa compatible Meshtastic (Heltec V3, LilyGO T-Beam, RAK
+WisBlock… environ 30 €) relié au téléphone en Bluetooth porte les messages à
+plusieurs kilomètres, d'un quartier à l'autre. On le choisit une fois dans
+**Connexions > Boîtier radio LoRa** ; ensuite FIWICHAT s'y relie tout seul
+quand il est allumé et à portée. Sans boîtier, rien ne change : routeur,
+Wi-Fi et Bluetooth comme avant.
+
+- Le boîtier est une liaison de plus du maillage (`lib/lora.dart`,
+  `lib/lora_device.dart`, `LoraBle.kt`). Il ne voit que des paquets déjà
+  chiffrés et signés.
+- Par la radio : messages privés et accusés, salon, annonces (une par personne
+  toutes les 20 min). Jamais les photos, vidéos, vocaux, ni les rattrapages.
+- Les paquets sont compactés sans perte (base64 → binaire), coupés en morceaux
+  de 200 octets (canal PRIVATE_APP, n° 256) ; un morceau perdu est redemandé.
+- Avant de relayer, on écoute un instant : si un autre boîtier a déjà envoyé
+  le paquet, on se tait.
+- La radio est lente : un privé fait environ 11 morceaux (≈ 20 s d'émission
+  en LongFast). Le préréglage « MediumFast » (sur tous les boîtiers) en
+  passe environ 3 fois plus.
+- La région radio doit être réglée une fois avec l'appli Meshtastic (Europe :
+  EU_868) ; sinon l'écran le signale.
+
 ## Installer sur Android
 
 L'APK (le fichier d'installation) est fabriqué automatiquement par GitHub :
