@@ -9,6 +9,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 
 import 'guest_http.dart';
+import 'install_guide.dart';
 import 'mesh.dart';
 
 export 'guest_http.dart';
@@ -86,13 +87,22 @@ class GuestServer {
   }
 }
 
-/// Envoie l'APK. [via] = 'quickshare' ou 'bluetooth' ouvre directement cette appli
-/// si elle existe, sinon (ou avec null) le menu de partage Android complet.
+/// Envoie l'APK avec son mode d'emploi d'installation (la personne reçoit
+/// 2 fichiers : fiwichat.apk et le guide). [via] = 'quickshare' ou 'bluetooth'
+/// ouvre directement cette appli si elle existe, sinon (ou avec null) le menu
+/// de partage Android complet.
 Future<bool> shareApp({String? via}) async {
   try {
-    return await _channel.invokeMethod<String>('shareApk', {'via': via}) !=
+    return await _channel.invokeMethod<String>('shareApk', shareApkArgs(via)) !=
         null;
   } catch (_) {
     return false;
   }
 }
+
+/// Ce qu'on passe au code Android pour partager : l'appli + le guide.
+Map<String, Object?> shareApkArgs(String? via) => {
+  'via': via,
+  'guide': kInstallGuideFile,
+  'guideName': kInstallGuideFileName,
+};

@@ -2399,6 +2399,8 @@ class ShareAppScreen extends StatelessWidget {
             'Donne l\'appli à quelqu\'un à côté de toi. Pas besoin d\'internet.',
             style: TextStyle(fontSize: 17),
           ),
+          const SizedBox(height: 8),
+          const _GuideNote(),
           const SizedBox(height: 16),
           _BigChoice(
             key: const Key('share-quick'),
@@ -2528,6 +2530,30 @@ class _BigChoice extends StatelessWidget {
   );
 }
 
+/// Rappelle que le mode d'emploi part avec l'appli.
+class _GuideNote extends StatelessWidget {
+  const _GuideNote();
+  @override
+  Widget build(BuildContext context) => Row(
+    key: const Key('share-guide-note'),
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      const Icon(Icons.menu_book, color: brand, size: 22),
+      const SizedBox(width: 8),
+      Expanded(
+        child: Text(
+          'L\'autre reçoit 2 fichiers : l\'appli et un mode d\'emploi '
+          '(« LISEZ-MOI ») qui explique quoi faire si Android bloque l\'installation.',
+          style: TextStyle(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+            fontSize: 15,
+          ),
+        ),
+      ),
+    ],
+  );
+}
+
 /// Ce que doit faire la personne qui reçoit le fichier (à lui montrer).
 class ReceiverSteps extends StatelessWidget {
   const ReceiverSteps({super.key});
@@ -2537,6 +2563,7 @@ class ReceiverSteps extends StatelessWidget {
     'Appuyer sur « Installer ».',
     'Si Play Protect s\'affiche : « Plus de détails » puis « Installer quand même ».',
     'Ouvrir FIWICHAT, choisir un pseudo, et appuyer sur « Autoriser » partout.',
+    'Ça bloque encore ? Ouvrir le fichier « LISEZ-MOI » reçu avec l\'appli : il explique chaque message.',
   ];
   @override
   Widget build(BuildContext context) => Card(
