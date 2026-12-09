@@ -68,6 +68,10 @@ const int kCrowd = 30;
 /// téléphone sous des centaines d'annonces par seconde.
 const int kNearHops = 4;
 
+/// Personnes gardées en mémoire au plus (une ville entière en annonce des
+/// milliers).
+const int kMaxPeople = 5000;
+
 /// Au-delà de 4 liaisons Bluetooth, on lâche celles en double (foule).
 const int kTrimAbove = 4;
 
@@ -308,8 +312,29 @@ class MeshNode {
       // voisin au hasard, pour retrouver un paquet perdu en route même si
       // personne n'a bougé.
       if (++_ticks % 8 == 0) syncNow(one: true);
+      if (_ticks % 40 == 0) prunePeople();
       _notify();
     });
+  }
+
+  /// Au plus [kMaxPeople] personnes en mémoire : on oublie d'abord celles
+  /// qu'on n'entend plus depuis le plus longtemps (jamais celles avec qui on a
+  /// parlé, ni les vérifiées, ni celles en ligne).
+  void prunePeople() {
+    if (people.length <= kMaxPeople) return;
+    final drop = people.values
+        .where(
+          (p) =>
+              !p.online &&
+              !p.verified &&
+              !(conversations[p.id]?.isNotEmpty ?? false),
+        )
+        .toList()
+      ..sort((a, b) => a.lastSeen.compareTo(b.lastSeen));
+    for (final p in drop.take(people.length - kMaxPeople)) {
+      people.remove(p.id);
+      _lastAnnounce.remove(p.id);
+    }
   }
 
   /// Économie de batterie quand l'appli n'est pas à l'écran.
@@ -463,6 +488,13 @@ class MeshNode {
       _zvSoon();
     }
     _zvSent.remove(key);
+    // Limites anti-spam de cette liaison : oubliées (en marchant, on croise des
+    // milliers de liaisons Bluetooth dans la journée).
+    _buckets.remove(key);
+    _dmBuckets.remove(key);
+    _chunkBuckets.remove(key);
+    _chunkTokens.remove(key);
+    _resyncAt.remove(key);
     // Un voisin en moins : on le dit TOUT DE SUITE aux autres. Sinon, pendant
     // quelques secondes, ils croiraient que ce voisin reçoit encore nos
     // paquets et ne les lui feraient plus suivre (un paquet pourrait se
@@ -651,6 +683,45 @@ class MeshNode {
   }
 
   // ---------- Boussole des quartiers ----------
+
+  /// Zones que j'ai annoncées (ou mises dans mes messages) ces 4 derniers
+  /// jours : un message « au loin » ne peut être pour moi que s'il va vers
+  /// l'une d'elles.
+  final Map<String, DateTime> _myZones = {};
+
+  /// Depuis quand je note mes zones. Tant que ça fait moins de 4 jours (appli
+  /// nouvelle ou mise à jour), j'essaie d'ouvrir tous les messages : je
+  /// pourrais avoir annoncé une zone avant de commencer à les noter.
+  DateTime? _myZonesSince;
+
+  /// Messages « au loin » relayés sans essayer de les ouvrir (pour les tests).
+  int skippedOpens = 0;
+
+  /// Pour les tests : fait comme si je notais mes zones depuis [d].
+  void debugZonesSince(DateTime d) => _myZonesSince = d;
+
+  String? _noteMyZone() {
+    final z = myZone;
+    final now = DateTime.now();
+    if (z != null) {
+      _myZones[z] = now;
+      _myZonesSince ??= now;
+    }
+    _myZones.removeWhere((_, t) => now.difference(t) > const Duration(days: 4));
+    return z;
+  }
+
+  /// Faux seulement si je connais mes zones et que [gz] n'en fait pas partie.
+  bool mayBeMine(String gz) {
+    final since = _myZonesSince;
+    if (since == null ||
+        DateTime.now().difference(since) < const Duration(days: 4)) {
+      return true;
+    }
+    final t = _myZones[gz];
+    return t != null &&
+        DateTime.now().difference(t) <= const Duration(days: 4);
+  }
 
   String? _gpsZone;
 
@@ -1572,6 +1643,9 @@ class MeshNode {
 
   final Map<String, DateTime> _lastResend = {};
 
+  /// Pour chaque message privé à moi pas encore reçu : (essais, dernier essai).
+  final Map<String, (int, DateTime)> _msgTries = {};
+
   /// Renvoie mes messages restés « personne à portée » (salon et privés).
   void _resendFailed() {
     if (links.isEmpty) return;
@@ -1596,7 +1670,7 @@ class MeshNode {
     for (final convo in conversations.keys.toList()) {
       if (convo == kGroupId) continue;
       if (conversations[convo]!.any((m) => m.mine && !m.delivered)) {
-        resendPending(convo);
+        resendPending(convo, backoff: true);
       }
     }
     _notify();
@@ -1604,7 +1678,12 @@ class MeshNode {
 
   /// Renvoie mes messages privés pas encore reçus par [to] (il vient de
   /// réapparaître). Même identifiant : il ne les verra pas deux fois.
-  int resendPending(String to, {bool force = false}) {
+  ///
+  /// [backoff] : renvoi parce qu'un nouveau voisin est apparu (en ville, ça
+  /// arrive tout le temps) : chaque message attend de plus en plus entre deux
+  /// essais (1 min, 2, 4… 1 h max) au lieu de retraverser la ville toutes les
+  /// 20 s. Quand le destinataire réapparaît, ça part tout de suite.
+  int resendPending(String to, {bool force = false, bool backoff = false}) {
     final now = DateTime.now();
     final last = _lastResend[to];
     if (!force &&
@@ -1619,6 +1698,11 @@ class MeshNode {
       if (!m.mine || m.delivered || m.mid == null) continue;
       if (_tooOld(m.time.millisecondsSinceEpoch)) continue;
       if (m.media != null && m.path == null) continue;
+      final tried = _msgTries[m.mid!];
+      if (backoff && tried != null) {
+        final wait = Duration(minutes: min(60, 1 << min(tried.$1, 6)));
+        if (now.difference(tried.$2) < wait) continue;
+      }
       final frame = _seal(
         {'mid': m.mid},
         to,
@@ -1629,7 +1713,12 @@ class MeshNode {
       );
       if (frame == null) continue;
       if (links.isEmpty) break;
+      if (frame.contains('"gz":')) {
+        _geoKeep((jsonDecode(frame) as Map<String, dynamic>)['id'] as String, frame);
+      }
       _flood(frame);
+      _msgTries[m.mid!] = ((tried?.$1 ?? 0) + 1, now);
+      if (_msgTries.length > 2000) _msgTries.remove(_msgTries.keys.first);
       m.failed = false;
       n++;
     }
@@ -1694,6 +1783,15 @@ class MeshNode {
   bool _onPrivate(Map<String, dynamic> p) {
     final e = p['e'], c = p['c'];
     if (e is! String || c is! String) return false;
+    // Message « au loin » pour une zone où je n'ai jamais été (ces 4 derniers
+    // jours) : il ne peut pas être pour moi, l'expéditeur ne connaît que les
+    // zones que j'ai annoncées. Je le fais suivre sans essayer de l'ouvrir
+    // (4 ms de calcul en moins par message, sur tout le trajet).
+    final gz = p['gz'];
+    if (gz is String && !mayBeMine(gz)) {
+      skippedOpens++;
+      return true;
+    }
     final opened = openPrivate(me, e, c);
     if (opened == null)
       return true; // pas pour moi : je fais juste suivre, sans rien afficher.
@@ -1799,7 +1897,7 @@ class MeshNode {
         mid: body['mid'],
         ack: body['ack'],
         media: mediaJson,
-        zone: myZone,
+        zone: _noteMyZone(),
         withKey: person.hops >= kGeoFar || !person.online,
       ),
     };
@@ -1831,12 +1929,13 @@ class MeshNode {
   /// [far] : faux pour une annonce de quartier (4 relais max, voir [kNearHops]).
   void _announce({bool far = true}) {
     if (far) _lastFarAnn = DateTime.now();
+    final zone = _noteMyZone();
     final p = <String, dynamic>{
       't': 'ann',
       'id': _newId(),
       'h': 0,
       if (!far) 'hm': kNearHops,
-      if (myZone != null) 'z': myZone,
+      if (zone != null) 'z': zone,
       'src': myId,
       'x': me.encId,
       'name': myName,
@@ -2025,10 +2124,19 @@ class MeshNode {
   }
 
   /// Sauvegarde (conversations + noms) pour retrouver l'historique après redémarrage.
+  ///
+  /// En ville, on entend des milliers de personnes : on ne garde que celles
+  /// avec qui on a parlé, vérifiées, ou vues ces 3 derniers jours (2 000 au
+  /// plus, les plus récentes).
   String exportState() => jsonEncode({
     'del': _deleted.toList(),
+    if (_myZonesSince != null)
+      'mz': {
+        's': _myZonesSince!.millisecondsSinceEpoch,
+        for (final e in _myZones.entries) e.key: e.value.millisecondsSinceEpoch,
+      },
     'people': {
-      for (final p in people.values)
+      for (final p in _peopleToKeep())
         p.id: {
           'n': p.name,
           'g': p.guest,
@@ -2048,6 +2156,21 @@ class MeshNode {
       ),
     ),
   });
+
+  Iterable<Person> _peopleToKeep() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    const days3 = 3 * 24 * 3600 * 1000;
+    final must = <Person>[], recent = <Person>[];
+    for (final p in people.values) {
+      if (p.verified || (conversations[p.id]?.isNotEmpty ?? false)) {
+        must.add(p);
+      } else if (p.lastAnnTs > 0 && now - p.lastAnnTs < days3) {
+        recent.add(p);
+      }
+    }
+    recent.sort((a, b) => b.lastAnnTs.compareTo(a.lastAnnTs));
+    return [...must, ...recent.take(2000)];
+  }
 
   void importState(String raw) {
     try {
@@ -2072,6 +2195,15 @@ class MeshNode {
       conversations.putIfAbsent(kGroupId, () => []);
       final del = j['del'];
       if (del is List) _deleted.addAll(del.whereType<String>());
+      final mz = j['mz'];
+      if (mz is Map && mz['s'] is int) {
+        _myZonesSince = DateTime.fromMillisecondsSinceEpoch(mz['s'] as int);
+        mz.forEach((k, v) {
+          if (k != 's' && v is int && _validZone(k) != null) {
+            _myZones[k as String] = DateTime.fromMillisecondsSinceEpoch(v);
+          }
+        });
+      }
     } catch (_) {}
     _notify();
   }

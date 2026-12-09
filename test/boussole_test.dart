@@ -42,6 +42,11 @@ void main() {
       ..encId = b.me.encId
       ..zone = '5:0';
     expect(b.people.containsKey(a.myId), isFalse); // b ne connaît pas a
+    // Tout le monde note ses zones depuis 5 jours : les relais ne perdent
+    // plus de temps à essayer d'ouvrir un message pour une autre zone.
+    for (final node in net.nodes.values) {
+      node.debugZonesSince(DateTime.now().subtract(const Duration(days: 5)));
+    }
     final before = net.wire.length;
     a.send(b.myId, 'coucou de l\'autre bout de la ville');
     for (var i = 0; i < 40; i++) {
@@ -55,7 +60,29 @@ void main() {
     final dms = net.wire.skip(before).where((w) => w.$4.startsWith('{"t":"dm"'));
     expect(dms.where((w) => w.$1.startsWith('cul')), isEmpty);
     expect(dms.where((w) => w.$2 == 'cul1'), isEmpty);
+    // Les relais du milieu n'ont pas essayé de l'ouvrir.
+    final skipped = net.nodes.values.fold<int>(0, (t, n) => t + n.skippedOpens);
+    expect(skipped, greaterThan(30));
+    expect(b.skippedOpens, 0);
     net.stop();
+  });
+
+  test('mes zones sont gardées après un redémarrage', () {
+    final id = Identity.generate();
+    final n1 = MeshNode(me: id, myName: 'moi')..setZone('7:7');
+    n1.announceNow();
+    n1.debugZonesSince(DateTime.now().subtract(const Duration(days: 5)));
+    n1.setZone('8:8');
+    n1.announceNow();
+    expect(n1.mayBeMine('7:7'), isTrue);
+    expect(n1.mayBeMine('9:9'), isFalse);
+    final n2 = MeshNode(me: id, myName: 'moi')..importState(n1.exportState());
+    expect(n2.mayBeMine('7:7'), isTrue);
+    expect(n2.mayBeMine('8:8'), isTrue);
+    expect(n2.mayBeMine('9:9'), isFalse);
+    // Appli toute neuve : on ouvre tout pendant 4 jours.
+    expect(MeshNode(me: id, myName: 'moi').mayBeMine('9:9'), isTrue);
+    n1.stop();
   });
 
   test('pas de chemin : le message attend chez un relais et part quand le pont revient', () async {

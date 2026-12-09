@@ -19,6 +19,7 @@ import android.os.PowerManager
  */
 class KeepAliveService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
+    private var lockMode = 0
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -50,13 +51,23 @@ class KeepAliveService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (wifiLock == null) {
+        // Écran éteint (appli en arrière-plan) : le Wi-Fi reste allumé mais peut
+        // se mettre en veille entre deux paquets (quelques dixièmes de seconde
+        // de retard, beaucoup moins de batterie). Appli à l'écran ou réseau
+        // invité ouvert : Wi-Fi à pleine vitesse.
+        if (intent?.hasExtra(EXTRA_POWER_SAVE) == true) {
+            powerSave = intent.getBooleanExtra(EXTRA_POWER_SAVE, false)
+        }
+        @Suppress("DEPRECATION")
+        val mode = if (powerSave) WifiManager.WIFI_MODE_FULL else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        if (wifiLock == null || mode != lockMode) {
+            wifiLock?.release()
             val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            @Suppress("DEPRECATION")
-            wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "fiwichat:wifi").apply {
+            wifiLock = wifi.createWifiLock(mode, "fiwichat:wifi").apply {
                 setReferenceCounted(false)
                 acquire()
             }
+            lockMode = mode
         }
         if (wakeLock == null) {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -66,6 +77,11 @@ class KeepAliveService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    companion object {
+        const val EXTRA_POWER_SAVE = "powerSave"
+        var powerSave = false
     }
 
     override fun onDestroy() {
