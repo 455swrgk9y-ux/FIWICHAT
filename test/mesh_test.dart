@@ -74,6 +74,17 @@ void main() {
     'un message privé de A arrive seulement chez G, invisible pour les relais',
     () async {
       final a = nodes['A']!, g = nodes['G']!;
+      // Les annonces du démarrage (qui contiennent les pseudos, c'est normal)
+      // doivent avoir fini de circuler avant qu'on regarde le fil : sur une
+      // machine chargée (CI), 50 ms ne suffisent pas toujours.
+      var quiet = 0;
+      for (var i = 0; i < 100 && quiet < 3; i++) {
+        final before = wire.length;
+        await settle();
+        final known =
+            a.people.containsKey(g.myId) && g.people.containsKey(a.myId);
+        quiet = known && wire.length == before ? quiet + 1 : 0;
+      }
       wire.clear();
       a.send(g.myId, 'Message secret pour G');
       await settle();

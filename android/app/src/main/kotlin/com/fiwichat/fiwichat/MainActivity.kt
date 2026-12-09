@@ -207,6 +207,17 @@ class MainActivity : FlutterActivity() {
                     "getApkPath" -> result.success(applicationInfo.sourceDir)
                     "radioStatus" -> result.success(radioStatus())
                     "lastLocation" -> result.success(lastLocation())
+                    // Boîtier LoRa (Meshtastic) en Bluetooth : voir LoraBle.kt.
+                    "loraStartScan" -> result.success(LoraBle.startScan(applicationContext))
+                    "loraScanResults" -> result.success(LoraBle.scanResults())
+                    "loraStopScan" -> { LoraBle.stopScan(applicationContext); result.success(true) }
+                    "loraConnect" -> result.success(
+                        LoraBle.connect(applicationContext, call.argument<String>("address") ?: "")
+                    )
+                    "loraDisconnect" -> { LoraBle.disconnect(); result.success(true) }
+                    "loraState" -> result.success(LoraBle.state())
+                    "loraWrite" -> result.success(LoraBle.write(call.argument<ByteArray>("data") ?: ByteArray(0)))
+                    "loraRead" -> result.success(LoraBle.read())
                     "startLocating" -> result.success(locator.start())
                     "locating" -> result.success(locator.current())
                     "stopLocating" -> { locator.stop(); result.success(true) }

@@ -273,7 +273,10 @@ class NearbyTransport {
     // Toutes les liaisons comptent (Bluetooth et Wi-Fi) : sur une box partagée,
     // les téléphones cherchent chacun à un moment différent, et à plusieurs ils
     // couvrent presque tout le temps.
-    final links = mesh.links.values.where((l) => l.kind != 'invite').length;
+    // (Pas le boîtier LoRa : il ne remplace pas les voisins d'à côté.)
+    final links = mesh.links.values
+        .where((l) => l.kind != 'invite' && l.kind != 'lora')
+        .length;
     switch (scan.decide(now, links)) {
       case ScanAction.start:
         _startDiscovery();
