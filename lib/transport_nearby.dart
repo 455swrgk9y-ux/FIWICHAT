@@ -270,7 +270,11 @@ class NearbyTransport {
   }
 
   void _scanDuty(DateTime now) {
-    switch (scan.decide(now, _connected.length)) {
+    // Toutes les liaisons comptent (Bluetooth et Wi-Fi) : sur une box partagée,
+    // les téléphones cherchent chacun à un moment différent, et à plusieurs ils
+    // couvrent presque tout le temps.
+    final links = mesh.links.values.where((l) => l.kind != 'invite').length;
+    switch (scan.decide(now, links)) {
       case ScanAction.start:
         _startDiscovery();
       case ScanAction.stop:

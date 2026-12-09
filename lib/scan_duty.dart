@@ -1,9 +1,10 @@
 // FIWICHAT - recherche Bluetooth par moments (économie de batterie).
 //
 // Chercher les téléphones autour (scan Bluetooth) est ce qui use le plus la
-// batterie. Quand le téléphone a déjà assez de voisins solides, il ne cherche
-// plus que 30 s toutes les 3 min ; il reste visible (les nouveaux venus le
-// trouvent et l'appellent). Dès qu'une liaison tombe, il recherche en continu.
+// batterie. Quand le téléphone a déjà assez de voisins solides (4 liaisons,
+// Bluetooth ou Wi-Fi), il ne cherche plus que 30 s toutes les 3 min ; il
+// reste visible (les nouveaux venus le trouvent et l'appellent). Dès qu'une
+// liaison tombe, il recherche en continu.
 import 'mesh.dart' show kTrimAbove;
 
 enum ScanAction { none, start, stop }
