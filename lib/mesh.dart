@@ -18,6 +18,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'crypto.dart';
+import 'location.dart';
 import 'media.dart';
 import 'rooms.dart';
 import 'safety.dart';
@@ -1657,6 +1658,14 @@ class MeshNode {
   static String mediaLabel(MediaMeta m) =>
       m.isAudio ? '🎤 Message vocal' : (m.isVideo ? '🎬 Vidéo' : '📷 Photo');
 
+  /// Texte d'une notification : "📷 Photo", "📍 Position", "Salut · 📍"...
+  static String noticeBody(String text, MediaMeta? md) {
+    final (rest, geo) = splitGeo(text);
+    final base = rest.isEmpty && md != null ? mediaLabel(md) : rest;
+    if (geo == null) return base;
+    return base.isEmpty ? '$kGeoPin Position' : '$base · $kGeoPin';
+  }
+
   bool _tooOld(int ts) =>
       DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(ts)) >
       kMaxAge;
@@ -1875,7 +1884,7 @@ class MeshNode {
     );
     if (md != null) media?.expect(md);
     if (openConversation != kGroupId) {
-      final body = text.isEmpty && md != null ? mediaLabel(md) : text;
+      final body = noticeBody(text, md);
       _notice(
         IncomingNotice(
           kGroupId,
@@ -1968,7 +1977,7 @@ class MeshNode {
     );
     if (md != null) media?.expect(md);
     if (openConversation != opened.fromId) {
-      final body = text.isEmpty && md != null ? mediaLabel(md) : text;
+      final body = noticeBody(text, md);
       _notice(
         IncomingNotice(
           opened.fromId,
@@ -2052,7 +2061,7 @@ class MeshNode {
         IncomingNotice(
           convo,
           '🔐 ${o.room.name}',
-          '${impostorWarning(o.fromId)}$name #${shortTag(o.fromId)} : ${o.text}',
+          '${impostorWarning(o.fromId)}$name #${shortTag(o.fromId)} : ${noticeBody(o.text, null)}',
         ),
       );
     }

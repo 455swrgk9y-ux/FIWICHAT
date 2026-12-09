@@ -10,7 +10,10 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'crypto.dart';
+import 'gps.dart';
 import 'guest_server.dart';
+import 'location.dart';
+import 'location_ui.dart';
 import 'media.dart';
 import 'mesh.dart';
 import 'radios.dart';
@@ -210,7 +213,10 @@ class AppServices {
 
   Future<void> _watchPosition() async {
     final p = await lastLocation();
-    if (p != null) mesh.setPosition(p.$1, p.$2);
+    if (p != null) {
+      mesh.setPosition(p.$1, p.$2);
+      MyPosition.note(GeoPoint(p.$1, p.$2));
+    }
   }
 
   void dispose() {
@@ -1363,6 +1369,7 @@ class _ChatScreenState extends State<ChatScreen> {
       kind: 'audio',
       mime: 'audio/mp4',
       durationMs: d.inMilliseconds,
+      caption: await _withMyGeo(''),
     );
     if (!ok)
       _toast('Envoi impossible : la personne n\'est pas encore connue ici.');
@@ -1404,6 +1411,10 @@ class _ChatScreenState extends State<ChatScreen> {
     super.initState();
     widget.mesh.openConversation = widget.convo;
     widget.mesh.markRead(widget.convo);
+    SharedPreferences.getInstance().then((p) {
+      final v = p.getBool(kGeoAttachPref) ?? false;
+      if (mounted && v != _geoAttach) setState(() => _geoAttach = v);
+    });
     AppServices.current?.clearNotice(widget.convo);
   }
 
@@ -1501,40 +1512,96 @@ class _ChatScreenState extends State<ChatScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
-  /// Choisir ou prendre une photo / vidéo, puis l'envoyer (le texte tapé sert de légende).
+  /// Joindre ma position aux photos, vidéos et vocaux (réglage gardé).
+  bool _geoAttach = false;
+
+  /// Ajoute ma position à la légende si le réglage est allumé.
+  Future<String> _withMyGeo(String caption) async {
+    if (!_geoAttach) return caption;
+    final f = await GpsReader.quick();
+    if (f == null) {
+      _toast('Position introuvable : envoyé sans la position.');
+      return caption;
+    }
+    return withGeo(caption, f.toSend, maxLength: kMaxText);
+  }
+
+  /// "Envoyer ma position" (le texte tapé sert de légende).
+  Future<void> _sendLocation() async {
+    final p = await showSendLocation(context, public: widget.convo == kGroupId);
+    if (p == null || !mounted) return;
+    final caption = _text.text.trim();
+    _text.clear();
+    widget.mesh.send(widget.convo, withGeo(caption, p, maxLength: kMaxText));
+  }
+
+  /// Choisir ou prendre une photo / vidéo, ou envoyer sa position
+  /// (le texte tapé sert de légende).
   Future<void> _pickMedia() async {
+    final media = widget.mesh.roomOf(widget.convo) == null;
     final choice = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
       builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.photo_library),
-              title: const Text('Photo de la galerie'),
-              onTap: () => Navigator.pop(context, 'photo'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.photo_camera),
-              title: const Text('Prendre une photo'),
-              onTap: () => Navigator.pop(context, 'camera'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.video_library),
-              title: const Text('Vidéo de la galerie'),
-              onTap: () => Navigator.pop(context, 'video'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.videocam),
-              title: const Text('Filmer une vidéo'),
-              subtitle: const Text('30 secondes maximum'),
-              onTap: () => Navigator.pop(context, 'film'),
-            ),
-          ],
+        child: StatefulBuilder(
+          builder: (context, setSheet) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (media) ...[
+                ListTile(
+                  leading: const Icon(Icons.photo_library),
+                  title: const Text('Photo de la galerie'),
+                  onTap: () => Navigator.pop(context, 'photo'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.photo_camera),
+                  title: const Text('Prendre une photo'),
+                  onTap: () => Navigator.pop(context, 'camera'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.video_library),
+                  title: const Text('Vidéo de la galerie'),
+                  onTap: () => Navigator.pop(context, 'video'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.videocam),
+                  title: const Text('Filmer une vidéo'),
+                  subtitle: const Text('30 secondes maximum'),
+                  onTap: () => Navigator.pop(context, 'film'),
+                ),
+              ],
+              ListTile(
+                key: const Key('attach-geo'),
+                leading: const Icon(Icons.location_on),
+                title: const Text('Ma position'),
+                subtitle: const Text('Par GPS, sans internet'),
+                onTap: () => Navigator.pop(context, 'geo'),
+              ),
+              if (media)
+                SwitchListTile(
+                  key: const Key('geo-attach-switch'),
+                  secondary: const Icon(Icons.add_location_alt_outlined),
+                  title: const Text('Joindre ma position'),
+                  subtitle: const Text('aux photos, vidéos et vocaux'),
+                  value: _geoAttach,
+                  onChanged: (v) async {
+                    setSheet(() => _geoAttach = v);
+                    setState(() {});
+                    final prefs = await SharedPreferences.getInstance();
+                    await prefs.setBool(kGeoAttachPref, v);
+                    if (v) await askLocationPermission();
+                  },
+                ),
+            ],
+          ),
         ),
       ),
     );
+    if (choice == 'geo') {
+      await _sendLocation();
+      return;
+    }
     if (choice == null) return;
     final picker = ImagePicker();
     XFile? file;
@@ -1576,9 +1643,9 @@ class _ChatScreenState extends State<ChatScreen> {
       bytes,
       kind: isVideo ? 'video' : 'photo',
       mime: _mimeOf(file.name, isVideo),
-      caption: caption.length > kMaxText
-          ? caption.substring(0, kMaxText)
-          : caption,
+      caption: await _withMyGeo(
+        caption.length > kMaxText ? caption.substring(0, kMaxText) : caption,
+      ),
     );
     if (!ok)
       _toast('Envoi impossible : la personne n\'est pas encore connue ici.');
@@ -1694,6 +1761,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     itemCount: msgs.length,
                     itemBuilder: (context, i) {
                       final m = msgs[msgs.length - 1 - i];
+                      final (rest, geo) = splitGeo(m.text);
                       final time =
                           '${m.time.hour.toString().padLeft(2, '0')}:${m.time.minute.toString().padLeft(2, '0')}';
                       return Align(
@@ -1739,10 +1807,17 @@ class _ChatScreenState extends State<ChatScreen> {
                                     ),
                                     child: MediaBubble(message: m),
                                   ),
-                                if (m.text.isNotEmpty)
+                                if (rest.isNotEmpty)
                                   Text(
-                                    cleanText(m.text),
+                                    cleanText(rest),
                                     style: const TextStyle(fontSize: 16),
+                                  ),
+                                if (geo != null)
+                                  LocationCard(
+                                    point: geo,
+                                    who: cleanName(m.fromName),
+                                    mine: m.mine,
+                                    sent: m.time,
                                   ),
                                 const SizedBox(height: 2),
                                 Text(
@@ -1771,16 +1846,19 @@ class _ChatScreenState extends State<ChatScreen> {
                 padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
                 child: Row(
                   children: [
-                    if (room == null)
-                      IconButton(
-                        key: const Key('attach'),
-                        onPressed: _pickMedia,
-                        tooltip: 'Envoyer une photo ou une vidéo',
-                        icon: const Icon(
-                          Icons.add_photo_alternate_outlined,
-                          size: 28,
-                        ),
+                    IconButton(
+                      key: const Key('attach'),
+                      onPressed: _pickMedia,
+                      tooltip: room == null
+                          ? 'Photo, vidéo ou position'
+                          : 'Envoyer ma position',
+                      icon: Icon(
+                        room == null
+                            ? Icons.add_photo_alternate_outlined
+                            : Icons.location_on_outlined,
+                        size: 28,
                       ),
+                    ),
                     Expanded(
                       child: TextField(
                         controller: _text,

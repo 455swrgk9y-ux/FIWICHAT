@@ -42,7 +42,13 @@
   .m .bar i { display:block; height:100%; background:var(--brand); }
   .m audio { display:block; width:240px; max-width:100%; margin:4px 0; }
   #mic.rec { background:#c0392b; color:#fff; }
-  #attach, #mic { width:48px; height:48px; border-radius:50%; border:0; background:var(--other); color:var(--text); font-size:22px; cursor:pointer; flex:none; display:flex; align-items:center; justify-content:center; }
+  #geo.wait { opacity:.5; }
+  .m .geo { margin:4px 0; padding:8px 10px; border-radius:12px; background:rgba(255,255,255,.55); border:1px solid rgba(0,0,0,.08); white-space:normal; }
+  .m .geo b { display:block; }
+  .m .geo .c { font-family:monospace; font-size:13px; color:var(--muted); }
+  .m .geo .d { color:var(--brand); }
+  .m .geo a { display:inline-block; margin-top:6px; padding:6px 12px; border-radius:16px; background:var(--brand-dark); color:#fff; text-decoration:none; font-size:14px; }
+  #attach, #mic, #geo { width:48px; height:48px; border-radius:50%; border:0; background:var(--other); color:var(--text); font-size:22px; cursor:pointer; flex:none; display:flex; align-items:center; justify-content:center; }
   .status { padding:6px 16px; font-size:13px; color:#fff; background:#c0392b; display:none; }
   .status.on { display:block; }
   .get { margin:8px 16px 4px; padding:12px 14px; border-radius:14px; background:var(--other); display:flex; gap:12px; align-items:center; }
@@ -71,7 +77,7 @@
   <div class="status" id="st2">Connexion perdue… reconnexion</div>
   <div class="hint" id="chint"></div>
   <div id="msgs"></div>
-  <form id="f"><label id="attach" for="file" title="Photo ou vidéo">📷</label><input id="file" type="file" accept="image/*,video/*" hidden><input id="afile" type="file" accept="audio/*" capture hidden><button type="button" id="mic" title="Message vocal">🎤</button><input id="text" placeholder="Écris un message" autocomplete="off" maxlength="2000"><button id="send" aria-label="Envoyer">➤</button></form>
+  <form id="f"><label id="attach" for="file" title="Photo ou vidéo">📷</label><input id="file" type="file" accept="image/*,video/*" hidden><input id="afile" type="file" accept="audio/*" capture hidden><button type="button" id="mic" title="Message vocal">🎤</button><button type="button" id="geo" title="Envoyer ma position">📍</button><input id="text" placeholder="Écris un message" autocomplete="off" maxlength="2000"><button id="send" aria-label="Envoyer">➤</button></form>
 </section>
 
 <script src="/nacl.js"></script>
@@ -93,6 +99,30 @@
   var SPACES = /[\s\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+/g, BIDI = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g;
   function cleanName(n) { return String(n == null ? '' : n).replace(INVIS, '').replace(SPACES, ' ').trim().slice(0, 40) || '?'; }
   function cleanText(t) { return String(t).replace(BIDI, ''); }
+  // ---- Position : une ligne lisible à la fin du message (même format que l'appli) ----
+  var GEO_RE = /^\u{1F4CD} (-?\d{1,2}\.\d{1,7}), (-?\d{1,3}\.\d{1,7})(?: · ±(\d{1,5}) m)?(?: · il y a (\d{1,4}) min)?$/u;
+  function splitGeo(text) {
+    var cut = text.lastIndexOf('\n'), last = (cut < 0 ? text : text.slice(cut + 1)).trim(), m = GEO_RE.exec(last);
+    if (!m) return { text: text, geo: null };
+    var g = { lat: parseFloat(m[1]), lon: parseFloat(m[2]), acc: m[3] ? parseInt(m[3], 10) : null, age: m[4] ? parseInt(m[4], 10) : null };
+    if (!isFinite(g.lat) || !isFinite(g.lon) || Math.abs(g.lat) > 90 || Math.abs(g.lon) > 180 || (g.lat === 0 && g.lon === 0)) return { text: text, geo: null };
+    return { text: cut < 0 ? '' : text.slice(0, cut).replace(/\s+$/, ''), geo: g };
+  }
+  function geoLine(g) { return '\u{1F4CD} ' + g.lat.toFixed(5) + ', ' + g.lon.toFixed(5) + (g.acc != null ? ' · ±' + Math.max(1, Math.min(99999, Math.round(g.acc))) + ' m' : ''); }
+  function rad(d) { return d * Math.PI / 180; }
+  function distM(a, b) { var h = Math.pow(Math.sin(rad(b.lat - a.lat) / 2), 2) + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.pow(Math.sin(rad(b.lon - a.lon) / 2), 2); return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h))); }
+  function bearing(a, b) { var y = Math.sin(rad(b.lon - a.lon)) * Math.cos(rad(b.lat)), x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) - Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(rad(b.lon - a.lon)); return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360; }
+  function compassWord(d) { return ['nord', 'nord-est', 'est', 'sud-est', 'sud', 'sud-ouest', 'ouest', 'nord-ouest'][Math.floor(((d % 360) + 22.5) / 45) % 8]; }
+  function fmtDist(m) { if (m < 1000) { var r = m < 100 ? Math.round(m / 5) * 5 : Math.round(m / 10) * 10; return r + ' m'; } var km = m / 1000; return km < 10 ? km.toFixed(1).replace('.', ',') + ' km' : Math.round(km) + ' km'; }
+  var myGeo = null;
+  function geoHtml(g, m) {
+    var ll = g.lat.toFixed(6) + ',' + g.lon.toFixed(6), d = '';
+    if (!m.mine && myGeo) { var dm = distM(myGeo, g); d = '<div class="d">' + (dm < 15 ? 'juste ici, à côté de toi' : 'à ' + fmtDist(dm) + ' vers le ' + compassWord(bearing(myGeo, g))) + '</div>'; }
+    var info = []; if (g.acc != null) info.push('précision ±' + g.acc + ' m'); if (g.age != null) info.push('relevée ' + g.age + ' min avant l’envoi');
+    return '<div class="geo"><b>\u{1F4CD} ' + (m.mine ? 'Ma position' : 'Position de ' + esc(m.name)) + '</b>' + d +
+      '<div class="c">' + g.lat.toFixed(5) + ', ' + g.lon.toFixed(5) + '</div>' + (info.length ? '<div class="c">' + info.join(' · ') + '</div>' : '') +
+      '<a href="geo:' + ll + '?q=' + ll + '">Ouvrir la carte</a></div>';
+  }
   var SOSIES = { 'а': 'a', 'в': 'b', 'е': 'e', 'ё': 'e', 'к': 'k', 'м': 'm', 'н': 'h', 'о': 'o', 'р': 'p', 'с': 'c', 'т': 't', 'у': 'y', 'х': 'x', 'ѕ': 's', 'і': 'i', 'ї': 'i', 'ј': 'j', 'ԁ': 'd', 'ɡ': 'g', 'һ': 'h', 'ӏ': 'l',
     'α': 'a', 'β': 'b', 'ε': 'e', 'η': 'n', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'γ': 'y', 'ω': 'w',
     '0': 'o', '1': 'l', '|': 'l', '3': 'e', '5': 's', '@': 'a', '$': 's', 'à': 'a', 'á': 'a', 'â': 'a', 'ä': 'a', 'ã': 'a', 'å': 'a', 'ç': 'c',
@@ -486,7 +516,7 @@
     if (!msgs.length) { box.innerHTML = '<div class="empty">Aucun message. Dis bonjour !</div>'; return; }
     box.innerHTML = msgs.map(function (m) {
       return '<div class="m' + (m.mine ? ' me' : '') + '">' + ((openConvo === GROUP || isRoom(openConvo)) && !m.mine ? '<div class="who">' + esc(m.name) + ' #' + tag(m.from) + '</div>' : '') +
-        (m.media ? mediaHtml(m) : '') + (m.text ? esc(cleanText(m.text)) : '') + '<div class="time">' + hhmm(m.ts) + (m.failed ? ' · non envoyé' : (m.delivered ? ' · ✓ reçu' : '')) + '</div></div>';
+        (m.media ? mediaHtml(m) : '') + (function () { var sg = splitGeo(cleanText(m.text || '')); return (sg.text ? esc(sg.text) : '') + (sg.geo ? geoHtml(sg.geo, m) : ''); })() + '<div class="time">' + hhmm(m.ts) + (m.failed ? ' · non envoyé' : (m.delivered ? ' · ✓ reçu' : '')) + '</div></div>';
     }).join('');
     if (atBottom || msgs[msgs.length - 1].mine) box.scrollTop = box.scrollHeight;
   }
@@ -548,6 +578,22 @@
     var convo = openConvo;
     if (file.size > MAX_MEDIA) { alert('Message vocal trop long (8 Mo maximum).'); return; }
     file.arrayBuffer().then(function (ab) { sendMedia(convo, new Uint8Array(ab), 'audio', file.type || 'audio/mp4', ''); });
+  };
+  // ---- Ma position : seulement si le navigateur l'autorise (souvent bloqué sans https) ----
+  function noGeo() { alert('Ton navigateur ne donne pas ta position sur cette page (sans internet, elle n\u2019est pas « sécurisée »). Installe l\u2019appli FIWICHAT pour envoyer ta position.'); }
+  $('geo').onclick = function () {
+    if (!openConvo || $('geo').classList.contains('wait')) return;
+    if (!window.isSecureContext || !navigator.geolocation) { noGeo(); return; }
+    var convo = openConvo; $('geo').classList.add('wait');
+    navigator.geolocation.getCurrentPosition(function (pos) {
+      $('geo').classList.remove('wait');
+      var g = { lat: pos.coords.latitude, lon: pos.coords.longitude, acc: pos.coords.accuracy };
+      if (!isFinite(g.lat) || !isFinite(g.lon)) { noGeo(); return; }
+      myGeo = g;
+      var cap = $('text').value.trim(), line = geoLine(g); $('text').value = '';
+      cap = cap.slice(0, Math.max(0, MAX_TEXT - line.length - 1)).replace(/\s+$/, '');
+      sendText(convo, cap ? cap + '\n' + line : line);
+    }, function () { $('geo').classList.remove('wait'); noGeo(); }, { enableHighAccuracy: true, timeout: 60000, maximumAge: 120000 });
   };
   $('back').onclick = function () { openConvo = null; show('home'); render(); };
   $('f').onsubmit = function (e) { e.preventDefault(); var t = $('text').value.trim(); if (!t) return; $('text').value = ''; sendText(openConvo, t); };

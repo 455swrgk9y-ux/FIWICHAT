@@ -207,6 +207,12 @@ class MainActivity : FlutterActivity() {
                     "getApkPath" -> result.success(applicationInfo.sourceDir)
                     "radioStatus" -> result.success(radioStatus())
                     "lastLocation" -> result.success(lastLocation())
+                    "startLocating" -> result.success(locator.start())
+                    "locating" -> result.success(locator.current())
+                    "stopLocating" -> { locator.stop(); result.success(true) }
+                    "startHeading" -> result.success(locator.startHeading())
+                    "heading" -> result.success(locator.heading())
+                    "stopHeading" -> { locator.stopHeading(); result.success(true) }
                     "wifiInfo" -> result.success(wifiInfo())
                     "rememberWifi" -> result.success(
                         rememberWifi(call.argument<String>("ssid") ?: "", call.argument<String>("password") ?: "")
@@ -563,7 +569,10 @@ class MainActivity : FlutterActivity() {
         p2p.first.removeGroup(p2p.second, null)
     }
 
+    private val locator by lazy { Locator(applicationContext) }
+
     override fun onDestroy() {
+        locator.release()
         // L'appli est fermée : on arrête tout (réseau invité, service d'arrière-plan).
         stopService(Intent(this, KeepAliveService::class.java))
         stopGuestHotspot()

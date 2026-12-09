@@ -128,7 +128,7 @@ Future<HttpServer> serveGuests(
       res.headers.set('Cross-Origin-Resource-Policy', 'same-origin');
       res.headers.set(
         'Permissions-Policy',
-        'camera=(self), microphone=(self), geolocation=()',
+        'camera=(self), microphone=(self), geolocation=(self)',
       );
       if (req.uri.path == '/fiwichat.apk') {
         final path = apkPath();
