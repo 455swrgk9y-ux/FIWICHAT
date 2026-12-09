@@ -249,7 +249,12 @@ class MainActivity : FlutterActivity() {
                     }
                     "openUrl" -> result.success(openUrl(call.argument<String>("url") ?: ""))
                     "openRadioSettings" -> result.success(openRadioSettings(call.argument<String>("which")))
-                    "shareApk" -> shareApk(call.argument<String>("via"), result)
+                    "shareApk" -> shareApk(
+                        call.argument<String>("via"),
+                        call.argument<String>("guide"),
+                        call.argument<String>("guideName"),
+                        result,
+                    )
                     "startKeepAlive" -> {
                         try {
                             startForegroundService(Intent(this, KeepAliveService::class.java))
@@ -498,37 +503,68 @@ class MainActivity : FlutterActivity() {
     )
     private val bluetoothPackages = listOf("com.android.bluetooth", "com.google.android.bluetooth")
 
-    private fun shareApk(via: String?, result: MethodChannel.Result) {
+    /** Envoie l'APK ET le mode d'emploi d'installation (2 fichiers d'un coup) :
+     *  si l'installation bloque, la personne qui reçoit a de quoi s'en sortir. */
+    private fun shareApk(via: String?, guide: String?, guideName: String?, result: MethodChannel.Result) {
         Thread {
             try {
                 val dir = File(cacheDir, "share").apply { mkdirs() }
                 val apk = File(dir, "fiwichat.apk")
                 File(applicationInfo.sourceDir).copyTo(apk, overwrite = true)
-                val uri = FileProvider.getUriForFile(this, "$packageName.files", apk)
-                val send = Intent(Intent.ACTION_SEND).apply {
+                val apkUri = FileProvider.getUriForFile(this, "$packageName.files", apk)
+                // Nom du guide : seulement des lettres, chiffres, - et _, en .html.
+                val safeName = guideName?.takeIf { Regex("^[A-Za-z0-9_-]{1,80}\\.html$").matches(it) }
+                val guideUri = if (guide != null && safeName != null) {
+                    val f = File(dir, safeName)
+                    f.writeText(guide, Charsets.UTF_8)
+                    FileProvider.getUriForFile(this, "$packageName.files", f)
+                } else null
+
+                val single = Intent(Intent.ACTION_SEND).apply {
                     type = "application/vnd.android.package-archive"
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    clipData = ClipData.newRawUri("fiwichat.apk", uri)
+                    putExtra(Intent.EXTRA_STREAM, apkUri)
+                    clipData = ClipData.newRawUri("fiwichat.apk", apkUri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val both = guideUri?.let { g ->
+                    Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                        // Deux sortes de fichiers : on annonce « n'importe quel fichier ».
+                        type = "*/*"
+                        putParcelableArrayListExtra(Intent.EXTRA_STREAM, arrayListOf(apkUri, g))
+                        clipData = ClipData.newRawUri("fiwichat.apk", apkUri).apply {
+                            addItem(ClipData.Item(g))
+                        }
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
                 }
                 val wanted = when (via) {
                     "quickshare" -> quickSharePackages
                     "bluetooth" -> bluetoothPackages
                     else -> emptyList()
                 }
-                val target = findTarget(send, wanted)
+                // D'abord les 2 fichiers ; si l'appli visée ne prend qu'un fichier, l'APK seul.
+                var send = both ?: single
+                var target = findTarget(send, wanted)
+                if (target == null && both != null && wanted.isNotEmpty()) {
+                    findTarget(single, wanted)?.let { send = single; target = it }
+                }
                 runOnUiThread {
                     try {
-                        if (target != null) {
-                            startActivity(Intent(send).setComponent(target))
-                            result.success("direct")
+                        val t = target
+                        if (t != null) {
+                            startActivity(Intent(send).setComponent(t))
+                            result.success(if (send === both) "direct+guide" else "direct")
                         } else {
                             startActivity(Intent.createChooser(send, "Envoyer FIWICHAT avec…"))
-                            result.success("liste")
+                            result.success(if (send === both) "liste+guide" else "liste")
                         }
                     } catch (e: Exception) {
                         // L'appli visée a refusé : on montre la liste complète.
-                        startActivity(Intent.createChooser(send, "Envoyer FIWICHAT avec…"))
+                        try {
+                            startActivity(Intent.createChooser(send, "Envoyer FIWICHAT avec…"))
+                        } catch (e2: Exception) {
+                            startActivity(Intent.createChooser(single, "Envoyer FIWICHAT avec…"))
+                        }
                         result.success("liste")
                     }
                 }

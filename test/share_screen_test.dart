@@ -34,6 +34,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Envoyer à côté'), findsOneWidget);
     expect(find.text('Avec un QR code'), findsOneWidget);
+    expect(find.byKey(const Key('share-guide-note')), findsOneWidget);
     await tester.scrollUntilVisible(
       find.text('Pour la personne qui reçoit'),
       200,
@@ -45,5 +46,14 @@ void main() {
     await tester.pump();
     final share = calls.singleWhere((c) => c.method == 'shareApk');
     expect((share.arguments as Map)['via'], 'quickshare');
+    // Le mode d'emploi part avec l'appli.
+    expect(
+      (share.arguments as Map)['guide'],
+      contains('Tu as reçu 2 fichiers'),
+    );
+    expect(
+      (share.arguments as Map)['guideName'],
+      'LISEZ-MOI-installer-FIWICHAT.html',
+    );
   });
 }

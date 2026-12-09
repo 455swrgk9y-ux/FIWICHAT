@@ -66,6 +66,8 @@ void main() {
     expect(html, contains('href="/fiwichat.apk"'));
     expect(html, contains('Autoriser cette source'));
     expect(html, contains('Installer quand même'));
+    // Le même guide que celui envoyé avec l'appli.
+    expect(html, contains('Auto Blocker'));
   });
 
   test(
