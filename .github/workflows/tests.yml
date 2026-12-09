@@ -5,6 +5,10 @@ name: Tests (avant de publier)
 on:
   pull_request:
 
+# Droits minimum : ces vérifications ne peuvent rien modifier sur GitHub.
+permissions:
+  contents: read
+
 jobs:
   tests:
     runs-on: ubuntu-latest
@@ -14,7 +18,7 @@ jobs:
         with:
           channel: stable
           flutter-version: 3.50.1
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
       - run: flutter analyze --no-fatal-infos
       - run: flutter test
 
@@ -32,5 +36,5 @@ jobs:
         with:
           channel: stable
           flutter-version: 3.50.1
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
       - run: flutter build apk --debug

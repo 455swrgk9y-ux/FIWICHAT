@@ -57,8 +57,21 @@ sinon avec l'appli d'enregistrement du téléphone.
 - **Vérification en face à face** : dans une conversation privée, le bouclier affiche vos deux
   empreintes. Si elles sont identiques sur les deux téléphones, touchez « C'est bien elle/lui » :
   un badge ✓ vérifié apparaît.
+- **Double verrou post-quantique** (depuis 1.0.22) : entre deux applis, les messages privés
+  sont fermés avec ML-KEM-768 (norme FIPS 203, résiste aux futurs ordinateurs quantiques)
+  ET X25519, comme Signal (PQXDH) et iMessage (PQ3). Il faut casser les deux pour lire.
+  Les clés s'échangent toutes seules au premier message. Vérifié octet par octet contre une
+  autre bibliothèque indépendante (noble-post-quantum).
+- **Taille cachée** : les messages privés sont bourrés à une taille ronde (256, 512, 1024…).
+- **Salons secrets** : un nom + un mot de passe (8 caractères minimum). Clé PBKDF2-HMAC-SHA512
+  (60 000 tours), messages chiffrés et signés, qui ressemblent à des messages privés pour les
+  relais. Disponible aussi sur la page invité.
+- **Zone et portée signées** dans les annonces : un relais ne peut pas mentir sur la position
+  de quelqu'un. Nouveaux venus : crédit anti-spam réduit pendant 10 minutes.
+- **Effacement d'urgence** (Réglages) : identité, messages, photos et salons effacés.
+- **Mises à jour** : empreinte SHA-256 publiée et vérifiée, signature Android vérifiée.
 - Le **salon général** est public par nature : tout le monde à portée peut le lire. Pour un
-  secret, utiliser les messages privés.
+  secret, utiliser les messages privés ou un salon secret.
 - Les invités reçoivent la page du téléphone hôte : ils doivent faire confiance à cette
   personne. Pour une sécurité maximale, installer l'appli.
 

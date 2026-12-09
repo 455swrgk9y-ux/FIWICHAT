@@ -19,6 +19,7 @@ import 'dart:typed_data';
 
 import 'crypto.dart';
 import 'media.dart';
+import 'rooms.dart';
 import 'safety.dart';
 import 'link_queue.dart' show isPrivateFrame;
 
@@ -132,6 +133,17 @@ class Person {
   int lastAnnTs = 0;
   bool verified = false; // codes comparés en face à face
   bool guest = false;
+
+  /// Sa clé post-quantique (ML-KEM-768), reçue dans un de ses messages.
+  String? pqKey;
+
+  /// Il m'a déjà écrit avec le double verrou : il a donc ma clé
+  /// post-quantique, inutile de la lui redonner.
+  bool pqOk = false;
+
+  /// Vu pour la première fois (les nouveaux venus ont un crédit anti-spam
+  /// plus petit : fabriquer mille fausses identités ne sert plus à rien).
+  DateTime firstSeen = DateTime.now();
   DateTime lastSeen = DateTime.now();
 
   /// Nombre de relais de sa dernière annonce (loin : plus de [kNearHops]).
@@ -1526,6 +1538,9 @@ class MeshNode {
   final Map<String, (double, DateTime)> _senderBuckets = {};
   static const double kSenderBurst = 20;
 
+  /// Durée pendant laquelle une personne compte comme « nouvelle ».
+  static const Duration kNewcomer = Duration(minutes: 10);
+
   /// [ann] : les annonces ont leur propre crédit (10 d'avance, 1 toutes les
   /// 2 s), sinon beaucoup d'allers-retours à portée (Bluetooth qui se coupe,
   /// changement de routeur) mangeraient le crédit des vrais messages.
@@ -1536,7 +1551,15 @@ class MeshNode {
     // borné, pour qu'un tricheur ne puisse pas s'en servir pour inonder.
     final bf = _catchingUp && !ann;
     final key = ann ? 'a:$src' : (bf ? 'b:$src' : src);
-    final burst = ann ? 10.0 : (bf ? 300.0 : kSenderBurst);
+    // Nouveau venu (vu depuis moins de 10 minutes) : crédit réduit de
+    // moitié. Fabriquer des milliers de fausses identités pour inonder ne
+    // donne presque plus rien ; les vrais habitués ne sont pas gênés.
+    final fresh =
+        DateTime.now().difference(people[src]?.firstSeen ?? DateTime.now()) <
+        kNewcomer;
+    final burst = ann
+        ? 10.0
+        : (bf ? 300.0 : (fresh ? kSenderBurst / 2 : kSenderBurst));
     final perMs = ann ? 1 / 2000 : (bf ? 5 / 1000 : 1 / 1000);
     final (tokens, at) = _senderBuckets[key] ?? (burst, now);
     final t = (tokens + now.difference(at).inMilliseconds * perMs)
@@ -1610,6 +1633,17 @@ class MeshNode {
     p['guest'] == true,
     p['ts'],
   ];
+
+  /// Champs de la 2e signature d'une annonce (zone et portée).
+  static List<Object?> annExtraFields(Map<String, dynamic> p) => [
+    'ann2',
+    p['id'],
+    p['src'],
+    p['z'],
+    p['hm'],
+    p['ts'],
+  ];
+
   static List<Object?> grpFields(Map<String, dynamic> p) => [
     'grp',
     p['id'],
@@ -1638,6 +1672,14 @@ class MeshNode {
     if (shown.isEmpty) return false;
     if (src == myId) return true;
     if (!_allowSender(src, ann: true)) return _later(p);
+    // Zone et portée signées : vérifiées. Quelqu'un qui a déjà signé les
+    // siennes doit toujours le faire (un relais ne peut pas retirer la
+    // signature pour mentir sur sa zone).
+    final sx = p['sx'];
+    final extraOk = sx != null && verifySig(src, annExtraFields(p), sx);
+    if (sx != null && !extraOk) return _forged(p);
+    if (!extraOk && _signsZone.contains(src)) return _forged(p);
+    if (extraOk) _signsZone.add(src);
     final person = people.putIfAbsent(src, () => Person(src, shown));
     // Une vieille annonce rejouée ne peut pas remettre un ancien pseudo.
     if (ts < person.lastAnnTs) return false;
@@ -1663,6 +1705,9 @@ class MeshNode {
     _notify();
     return true;
   }
+
+  /// Personnes qui signent leur zone (on l'exige ensuite).
+  final Set<String> _signsZone = {};
 
   /// Accusés de réception en attente de la clé de l'expéditeur.
   final Map<String, Set<String>> _lateAcks = {};
@@ -1714,6 +1759,18 @@ class MeshNode {
     }
     for (final convo in conversations.keys.toList()) {
       if (convo == kGroupId) continue;
+      if (convo.startsWith(kRoomPrefix)) {
+        // Salon secret : mes messages « non envoyés » repartent.
+        final room = roomOf(convo);
+        if (room == null) continue;
+        for (final m in conversations[convo]!) {
+          if (!m.mine || !m.failed || m.mid == null) continue;
+          if (_tooOld(m.time.millisecondsSinceEpoch)) continue;
+          _flood(_roomFrame(room, m.mid!, m.text, m.time));
+          m.failed = false;
+        }
+        continue;
+      }
       if (conversations[convo]!.any((m) => m.mine && !m.delivered)) {
         resendPending(convo, backoff: true);
       }
@@ -1843,8 +1900,11 @@ class MeshNode {
       return true;
     }
     final opened = openPrivate(me, e, c);
-    if (opened == null)
+    if (opened == null) {
+      // Peut-être un message d'un de mes salons secrets.
+      if (rooms.isNotEmpty) _onRoom(c);
       return true; // pas pour moi : je fais juste suivre, sans rien afficher.
+    }
     final convo = conversations[opened.fromId] ?? const <ChatMessage>[];
     if (_tooOld(opened.ts) || tooNew(opened.ts)) return true;
     final fromName = cleanName(opened.fromName).isEmpty
@@ -1861,6 +1921,12 @@ class MeshNode {
     if (person.encId == null && opened.encKey != null) {
       person.encId = opened.encKey;
     }
+    // Clé post-quantique jointe : mes prochains messages auront le double verrou.
+    if (opened.pqKey != null && person.pqKey != opened.pqKey) {
+      person.pqKey = opened.pqKey;
+      _notify();
+    }
+    if (opened.hybrid) person.pqOk = true;
     if (opened.ack != null) {
       // Accusé de réception : le destinataire a bien reçu mon message.
       for (final m in convo) {
@@ -1914,6 +1980,84 @@ class MeshNode {
     return true;
   }
 
+  // ---------- Salons secrets ----------
+
+  /// Mes salons secrets (identifiant -> salon).
+  final Map<String, SecretRoom> rooms = {};
+
+  SecretRoom? roomOf(String convo) => convo.startsWith(kRoomPrefix)
+      ? rooms[convo.substring(kRoomPrefix.length)]
+      : null;
+
+  /// Rejoint (ou crée) un salon secret.
+  void joinRoom(SecretRoom r) {
+    rooms[r.id] = r;
+    conversations.putIfAbsent(r.convo, () => []);
+    _notify();
+  }
+
+  /// Quitte un salon secret : sa clé et ses messages sont effacés ici.
+  void leaveRoom(String id) {
+    final r = rooms.remove(id);
+    if (r != null) conversations.remove(r.convo);
+    _notify();
+  }
+
+  String _roomFrame(SecretRoom r, String mid, String text, DateTime time) {
+    final p = <String, dynamic>{
+      't': 'dm',
+      'id': _newId(),
+      'h': 0,
+      ...sealRoom(
+        room: r,
+        me: me,
+        myName: myName,
+        mid: mid,
+        text: text,
+        ts: time.millisecondsSinceEpoch,
+      ),
+    };
+    // Même portée que le salon général.
+    final sh = salonHops();
+    if (sh < kMaxHops) p['hm'] = sh;
+    _markSeen(p['id'] as String);
+    final frame = jsonEncode(p);
+    _carryFrame(p['id'] as String, frame);
+    return frame;
+  }
+
+  void _onRoom(String c) {
+    final o = openRoom(rooms.values, c);
+    if (o == null || o.fromId == myId) return;
+    if (_tooOld(o.ts) || tooNew(o.ts) || o.text.length > kMaxText) return;
+    final convo = o.room.convo;
+    final list = conversations[convo] ?? const <ChatMessage>[];
+    if (list.any((m) => m.mid == o.mid && m.fromId == o.fromId)) return;
+    if (!_allowSender(o.fromId)) return;
+    final name = cleanName(o.fromName).isEmpty ? '?' : cleanName(o.fromName);
+    people.putIfAbsent(o.fromId, () => Person(o.fromId, name)).lastSeen =
+        DateTime.now();
+    _addMessage(
+      convo,
+      ChatMessage(
+        fromId: o.fromId,
+        fromName: name,
+        text: o.text,
+        mid: o.mid,
+        time: DateTime.fromMillisecondsSinceEpoch(o.ts),
+      ),
+    );
+    if (openConversation != convo) {
+      _notice(
+        IncomingNotice(
+          convo,
+          '🔐 ${o.room.name}',
+          '${impostorWarning(o.fromId)}$name #${shortTag(o.fromId)} : ${o.text}',
+        ),
+      );
+    }
+  }
+
   /// Fabrique un paquet privé chiffré et signé (null si la clé du destinataire est inconnue).
   String? _seal(
     Map<String, String?> body,
@@ -1952,6 +2096,10 @@ class MeshNode {
         media: mediaJson,
         zone: _noteMyZone(),
         withKey: person.hops >= kGeoFar || !person.online,
+        recipientPq: person.guest ? null : person.pqKey,
+        // Ma clé post-quantique, dans les vrais messages (pas les accusés),
+        // tant qu'il ne s'en sert pas encore.
+        withPq: !person.guest && !person.pqOk && body['ack'] == null,
       ),
     };
     // Loin (ou plus vu) et sa zone connue : boussole des quartiers.
@@ -1996,6 +2144,9 @@ class MeshNode {
       'ts': DateTime.now().millisecondsSinceEpoch,
     };
     p['sig'] = me.sign(annFields(p));
+    // 2e signature (depuis 1.0.22) : zone et portée ne peuvent plus être
+    // changées en route par un relais tricheur.
+    p['sx'] = me.sign(annExtraFields(p));
     final frame = jsonEncode(p);
     _markSeen(p['id'] as String);
     _myAnn = (frame, DateTime.now());
@@ -2032,6 +2183,9 @@ class MeshNode {
       msg.sig = p['sig'] as String;
       _markSeen(mid);
       frame = jsonEncode(p);
+    } else if (convo.startsWith(kRoomPrefix)) {
+      final room = roomOf(convo);
+      frame = room == null ? null : _roomFrame(room, mid, text, now);
     } else {
       frame = _seal(
         {'mid': mid},
@@ -2188,6 +2342,7 @@ class MeshNode {
         's': _myZonesSince!.millisecondsSinceEpoch,
         for (final e in _myZones.entries) e.key: e.value.millisecondsSinceEpoch,
       },
+    'rooms': {for (final r in rooms.values) r.id: r.toJson()},
     'people': {
       for (final p in _peopleToKeep())
         p.id: {
@@ -2196,6 +2351,8 @@ class MeshNode {
           'x': p.encId,
           'v': p.verified,
           'a': p.lastAnnTs,
+          if (p.pqKey != null) 'q': p.pqKey,
+          if (p.pqOk) 'qo': true,
           if (p.zone != null) 'z': p.zone,
         },
     },
@@ -2237,6 +2394,9 @@ class MeshNode {
         p.encId = v['x'] as String?;
         p.verified = v['v'] == true;
         p.lastAnnTs = (v['a'] as num?)?.toInt() ?? 0;
+        if (validPqKey(v['q'])) p.pqKey = v['q'] as String;
+        p.pqOk = v['qo'] == true;
+        p.firstSeen = DateTime.fromMillisecondsSinceEpoch(0);
         p.zone = _validZone(v['z']) ?? p.zone;
         p.lastSeen = DateTime.fromMillisecondsSinceEpoch(0);
       });
@@ -2246,6 +2406,13 @@ class MeshNode {
             .toList();
       });
       conversations.putIfAbsent(kGroupId, () => []);
+      final rs = j['rooms'];
+      if (rs is Map) {
+        rs.forEach((id, v) {
+          final r = id is String ? SecretRoom.fromJson(id, v) : null;
+          if (r != null) joinRoom(r);
+        });
+      }
       final del = j['del'];
       if (del is List) _deleted.addAll(del.whereType<String>());
       final mz = j['mz'];

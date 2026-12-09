@@ -165,8 +165,57 @@
     if (far) { if (hostZone) inner.z = hostZone; inner.x = myEnc; }
     inner.sig = sign(dmFields(myId, toId, mid, text, ack, ts, media));
     var eph = nacl.box.keyPair(), n = nacl.randomBytes(24);
-    return { e: b64(eph.publicKey), c: b64(concat(n, nacl.box(enc.encode(JSON.stringify(inner)), n, key, eph.secretKey))), ts: ts, gz: far ? who.z : null };
+    return { e: b64(eph.publicKey), c: b64(concat(n, nacl.box(padJson(inner), n, key, eph.secretKey))), ts: ts, gz: far ? who.z : null };
   }
+  // Bourrage : taille ronde (256, 512, 1024... comme l'appli), pour qu'un
+  // espion ne devine rien à la taille du message.
+  function padTarget(len) { var b = [256, 512, 1024, 2048, 4096, 6144]; for (var i = 0; i < b.length; i++) if (len <= b[i]) return b[i]; return Math.ceil(len / 512) * 512; }
+  function padJson(m) { var len = enc.encode(JSON.stringify(m)).length + 8; m.p = ' '.repeat(padTarget(len) - len); var out = enc.encode(JSON.stringify(m)); delete m.p; return out; }
+
+  // ---- Salons secrets (même calcul que l'appli : PBKDF2-HMAC-SHA512, 60 000 tours) ----
+  var ROOM = 'salon:', ROOM_ROUNDS = 60000, rooms = Object.create(null);
+  function hmac512(key, msg) {
+    if (key.length > 128) key = nacl.hash(key);
+    var ip = new Uint8Array(128 + msg.length), op = new Uint8Array(192);
+    for (var i = 0; i < 128; i++) { var b = i < key.length ? key[i] : 0; ip[i] = b ^ 0x36; op[i] = b ^ 0x5c; }
+    ip.set(msg, 128); op.set(nacl.hash(ip), 128); return nacl.hash(op);
+  }
+  function pbkdf2(pass, salt, rounds) {
+    var first = new Uint8Array(salt.length + 4); first.set(salt); first[salt.length + 3] = 1;
+    var u = hmac512(pass, first), out = new Uint8Array(u);
+    for (var i = 1; i < rounds; i++) { u = hmac512(pass, u); for (var j = 0; j < 64; j++) out[j] ^= u[j]; }
+    return out;
+  }
+  function deriveRoom(name, pass) {
+    name = cleanName(name);
+    var out = pbkdf2(enc.encode(pass), enc.encode('FIWICHAT-salon|' + name.toLowerCase()), ROOM_ROUNDS);
+    var id = Array.from(out.subarray(32, 40), function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
+    return { id: id, n: name, k: out.slice(0, 32) };
+  }
+  function saveRooms() { var o = {}; for (var id in rooms) o[id] = { n: rooms[id].n, k: b64(rooms[id].k) }; store('fiwi_rooms', JSON.stringify(o)); }
+  try { var rs = JSON.parse(store('fiwi_rooms') || '{}'); for (var rid0 in rs) { var kk = unb64(rs[rid0].k); if (kk.length === 32 && /^[0-9a-f]{16}$/.test(rid0)) rooms[rid0] = { id: rid0, n: cleanName(rs[rid0].n), k: kk }; } } catch (e) {}
+  function roomFields(room, mid, src, name, text, ts) { return ['room', room, mid, src, name, text, ts]; }
+  function sealRoom(r, text, ts, mid) {
+    var body = { room: r.id, src: myId, name: myName, mid: mid, text: text, ts: ts };
+    body.sig = sign(roomFields(r.id, mid, myId, myName, text, ts));
+    var n = nacl.randomBytes(24);
+    return { t: 'dm', id: rid(), h: 0, e: b64(nacl.randomBytes(32)), c: b64(concat(n, nacl.secretbox(padJson(body), n, r.k))) };
+  }
+  function openRoom(c) {
+    var d; try { d = unb64(c); } catch (e) { return null; } if (d.length < 40) return null;
+    for (var id in rooms) {
+      var o = nacl.secretbox.open(d.subarray(24), d.subarray(0, 24), rooms[id].k); if (!o) continue;
+      try {
+        var b = JSON.parse(dec.decode(o));
+        if (b.room !== id || typeof b.src !== 'string' || typeof b.name !== 'string' || typeof b.text !== 'string' || typeof b.mid !== 'string' || typeof b.ts !== 'number') return null;
+        if (!verify(b.src, roomFields(id, b.mid, b.src, b.name, b.text, b.ts), b.sig)) return null;
+        return { room: id, from: b.src, name: cleanName(b.name), text: b.text, ts: b.ts, mid: b.mid };
+      } catch (e) { return null; }
+    }
+    return null;
+  }
+  function isRoom(c) { return typeof c === 'string' && c.indexOf(ROOM) === 0; }
+
   function unseal(e, c) {
     try {
       var d = unb64(c); if (d.length < 40) return null;
@@ -342,7 +391,15 @@
       addMsg(GROUP, { from: p.src, name: cleanName(p.name), text: p.text, ts: p.ts, media: p.m || null, mid: p.id });
     } else if (p.t === 'dm') {
       var m = unseal(p.e, p.c);
-      if (!m) return; // pas pour moi : le téléphone hôte s'occupe du relais
+      if (!m) {
+        // Peut-être un message d'un de mes salons secrets.
+        var r = openRoom(p.c);
+        if (r && r.from !== myId && !badTime(r.ts) && r.text.length <= MAX_TEXT) {
+          var rc = ROOM + r.room;
+          if (!(convos[rc] || []).some(function (x) { return x.mid === r.mid && x.from === r.from; })) addMsg(rc, r);
+        }
+        return; // sinon pas pour moi : le téléphone hôte s'occupe du relais
+      }
       if (badTime(m.ts)) return;
       m.name = cleanName(m.name);
       people[m.from] = people[m.from] || { id: m.from, name: m.name }; people[m.from].seen = Date.now();
@@ -369,7 +426,12 @@
       var p = { t: 'grp', id: m.mid, h: 0, src: myId, name: m.name, text: m.text, ts: m.ts }; p.sig = sign(grpFields(p));
       if (sendFrame(p)) m.failed = false;
     });
-    Object.keys(convos).forEach(function (c) { if (c !== GROUP) resendTo(c); });
+    Object.keys(convos).forEach(function (c) {
+      if (isRoom(c)) {
+        var r = rooms[c.slice(ROOM.length)]; if (!r) return;
+        convos[c].forEach(function (m) { if (m.mine && m.failed && Date.now() - m.ts <= MAX_AGE) { var f = sealRoom(r, m.text, m.ts, m.mid); markSeen(f.id); if (sendFrame(f)) m.failed = false; } });
+      } else if (c !== GROUP) resendTo(c);
+    });
     render();
   }
   function resendTo(to) {
@@ -382,6 +444,7 @@
   function sendText(convo, text) {
     var ts = Date.now(), mid = rid(), ok;
     if (convo === GROUP) { var p = { t: 'grp', id: mid, h: 0, src: myId, name: myName, text: text, ts: ts }; p.sig = sign(grpFields(p)); markSeen(mid); ok = sendFrame(p); }
+    else if (isRoom(convo)) { var r = rooms[convo.slice(ROOM.length)]; if (!r) return; var f = sealRoom(r, text, ts, mid); markSeen(f.id); ok = sendFrame(f); }
     else ok = sendDm(convo, { text: text, ts: ts, mid: mid });
     addMsg(convo, { from: myId, name: myName, text: text, ts: ts, mine: true, mid: mid, failed: !ok });
   }
@@ -404,7 +467,9 @@
     var list = Object.values(people).filter(function (p) { return online(p) || (convos[p.id] || []).length; })
       .sort(function (a, b) { return String(a.name).localeCompare(String(b.name)); });
     var n = list.filter(online).length;
-    var h = item(GROUP, 'Salon général', n ? n + ' personne' + (n > 1 ? 's' : '') + ' connectée' + (n > 1 ? 's' : '') : 'Personne pour l’instant', true, GROUP_ICON) + '<hr>';
+    var h = item(GROUP, 'Salon général', n ? n + ' personne' + (n > 1 ? 's' : '') + ' connectée' + (n > 1 ? 's' : '') : 'Personne pour l’instant', true, GROUP_ICON);
+    for (var id in rooms) h += item(ROOM + id, '\u{1F510} ' + rooms[id].n, 'Salon secret · seuls ceux qui ont le mot de passe lisent', true, '\u{1F512}');
+    h += '<li data-id="+salon" data-name=""><div class="av">+</div><div class="grow"><div class="t">Rejoindre un salon secret</div><div class="s">Nom + mot de passe donnés en face à face</div></div></li><hr>';
     if (!list.length) h += '<li style="cursor:default;color:var(--muted)">Recherche des autres personnes…</li>';
     var dupMe = false;
     list.forEach(function (p) {
@@ -420,18 +485,26 @@
     var msgs = convos[openConvo] || [], box = $('msgs'), atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
     if (!msgs.length) { box.innerHTML = '<div class="empty">Aucun message. Dis bonjour !</div>'; return; }
     box.innerHTML = msgs.map(function (m) {
-      return '<div class="m' + (m.mine ? ' me' : '') + '">' + (openConvo === GROUP && !m.mine ? '<div class="who">' + esc(m.name) + ' #' + tag(m.from) + '</div>' : '') +
+      return '<div class="m' + (m.mine ? ' me' : '') + '">' + ((openConvo === GROUP || isRoom(openConvo)) && !m.mine ? '<div class="who">' + esc(m.name) + ' #' + tag(m.from) + '</div>' : '') +
         (m.media ? mediaHtml(m) : '') + (m.text ? esc(cleanText(m.text)) : '') + '<div class="time">' + hhmm(m.ts) + (m.failed ? ' · non envoyé' : (m.delivered ? ' · ✓ reçu' : '')) + '</div></div>';
     }).join('');
     if (atBottom || msgs[msgs.length - 1].mine) box.scrollTop = box.scrollHeight;
   }
   $('list').addEventListener('click', function (e) {
     var li = e.target.closest('li[data-id]'); if (!li) return;
+    if (li.dataset.id === '+salon') { joinRoom(); return; }
     openConvo = li.dataset.id; delete unread[openConvo];
     $('ctitle').textContent = li.dataset.name;
-    $('chint').textContent = openConvo === GROUP ? 'Tout le monde voit ces messages.' : '\u{1F512} Privé : chiffré, seul(e) ' + li.dataset.name + ' peut le lire.';
+    $('attach').style.display = $('mic').style.display = isRoom(openConvo) ? 'none' : '';
+    $('chint').textContent = isRoom(openConvo) ? '\u{1F510} Salon secret : chiffré avec le mot de passe, seuls ceux qui le connaissent lisent.' : openConvo === GROUP ? 'Tout le monde voit ces messages.' : '\u{1F512} Privé : chiffré, seul(e) ' + li.dataset.name + ' peut le lire.';
     show('chat'); render(); $('msgs').scrollTop = 1e9;
   });
+  function joinRoom() {
+    var name = prompt('Nom du salon secret ?'); if (!name || !cleanName(name) || cleanName(name) === '?') return;
+    var pass = prompt('Mot de passe du salon (8 caractères minimum) ?'); if (pass == null) return;
+    if (pass.length < 8) { alert('Mot de passe trop court : 8 caractères minimum.'); return; }
+    var r = deriveRoom(name, pass); rooms[r.id] = r; convos[ROOM + r.id] = convos[ROOM + r.id] || []; saveRooms(); render();
+  }
   $('file').onchange = function () {
     var file = this.files && this.files[0]; this.value = ''; if (!file || !openConvo) return;
     var convo = openConvo, caption = $('text').value.trim().slice(0, MAX_TEXT); $('text').value = '';

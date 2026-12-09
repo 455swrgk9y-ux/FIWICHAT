@@ -171,8 +171,10 @@ void main() {
       final got = a.conversations[kGroupId]!
           .where((m) => m.fromId == spam.id)
           .length;
-      expect(got, lessThanOrEqualTo(21));
-      expect(got, greaterThanOrEqualTo(18));
+      // Inconnu jusque-là = nouveau venu : crédit réduit de moitié (10 au
+      // lieu de 20) depuis le 2e tour de sécurité.
+      expect(got, lessThanOrEqualTo(11));
+      expect(got, greaterThanOrEqualTo(9));
       // Les autres personnes passent toujours.
       a.receive(signedGrp(b.me, 'Bob', 'normal', id: 'n1'), 'v1');
       expect(a.conversations[kGroupId]!.last.text, 'normal');

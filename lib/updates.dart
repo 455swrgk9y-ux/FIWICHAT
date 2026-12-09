@@ -11,6 +11,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart' as hash;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -27,9 +28,13 @@ class UpdateOffer {
     required this.build,
     required this.apkUrl,
     required this.fromPhone,
+    this.sha256,
   });
   final int build;
   final String apkUrl;
+
+  /// Empreinte SHA-256 attendue du fichier (publiée avec la version), ou null.
+  final String? sha256;
 
   /// true : la version vient d'un téléphone à côté (sans internet).
   final bool fromPhone;
@@ -102,6 +107,16 @@ class Updater {
     }
   }
 
+  /// Empreinte SHA-256 publiée dans version.json (64 caractères hex), ou null.
+  static String? parseSha(String body) {
+    try {
+      final h = (jsonDecode(body) as Map<String, dynamic>)['sha256'];
+      return h is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(h) ? h : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Regarde sur internet s'il existe une version plus récente. Sans internet : rien.
   Future<void> checkInternet() async {
     if (myBuild == null) return;
@@ -110,13 +125,15 @@ class Updater {
       final req = await c.getUrl(Uri.parse('$releaseBase/version.json'));
       final res = await req.close().timeout(const Duration(seconds: 15));
       if (res.statusCode != 200) return;
-      final build = parseVersion(await utf8.decodeStream(res));
+      final body = await utf8.decodeStream(res);
+      final build = parseVersion(body);
       if (build != null) {
         consider(
           UpdateOffer(
             build: build,
             apkUrl: '$releaseBase/fiwichat.apk',
             fromPhone: false,
+            sha256: parseSha(body),
           ),
         );
       }
@@ -140,6 +157,8 @@ class Updater {
       if (total > kMaxApkBytes) return null;
       var got = 0;
       final sink = f.openWrite();
+      final digest = _DigestSink();
+      final hasher = hash.sha256.startChunkedConversion(digest);
       try {
         await for (final chunk in res) {
           got += chunk.length;
@@ -147,10 +166,18 @@ class Updater {
           // pourrait remplir la mémoire du téléphone).
           if (got > kMaxApkBytes) throw const FormatException('trop gros');
           sink.add(chunk);
+          hasher.add(chunk);
           if (total > 0) progress.value = got / total;
         }
       } finally {
         await sink.close();
+      }
+      hasher.close();
+      // Empreinte publiée : le fichier doit être EXACTEMENT celui-là
+      // (rien d'abîmé ni de remplacé en route).
+      final want = o.sha256;
+      if (want != null && digest.value?.toString() != want) {
+        throw const FormatException('empreinte fausse');
       }
       return got > 0 ? f : null;
     } catch (_) {
@@ -216,4 +243,12 @@ Future<bool> openUrl(String url) async {
   } catch (_) {
     return false;
   }
+}
+
+class _DigestSink implements Sink<hash.Digest> {
+  hash.Digest? value;
+  @override
+  void add(hash.Digest data) => value = data;
+  @override
+  void close() {}
 }

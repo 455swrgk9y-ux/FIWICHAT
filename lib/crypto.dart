@@ -14,6 +14,7 @@ import 'dart:convert';
 import 'package:pinenacl/digests.dart';
 import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:pinenacl/x25519.dart';
+import 'package:pqcrypto/pqcrypto.dart' show PqcKem;
 
 Uint8List _rand(int n) => PineNaClUtils.randombytes(n);
 
@@ -23,24 +24,51 @@ class Identity {
     this.encryption, {
     this.previous = const [],
     int? encSince,
-  }) : encSince = encSince ?? DateTime.now().millisecondsSinceEpoch;
+    Uint8List? pqSeed,
+  }) : encSince = encSince ?? DateTime.now().millisecondsSinceEpoch,
+       pqSeed = pqSeed ?? _rand(64);
 
   factory Identity.generate() =>
       Identity(ed.SigningKey.generate(), PrivateKey.generate());
 
   /// Format sauvegardé : "graine.clé[.ancienne-clé...]|date-de-la-clé" en base64.
   /// L'ancien format "graine.clé" (sans date) reste lisible.
+  /// Troisième partie (depuis 1.0.22) : "pq:graine" de la clé post-quantique.
+  /// Une ancienne identité sans elle en reçoit une nouvelle (même code).
   factory Identity.fromBase64(String s) {
     final bar = s.split('|');
     final parts = bar[0].split('.');
     if (parts.length < 2) throw const FormatException('ancienne clé');
+    Uint8List? pq;
+    for (final extra in bar.skip(2)) {
+      if (extra.startsWith('pq:')) {
+        final b = base64Decode(extra.substring(3));
+        if (b.length == 64) pq = b;
+      }
+    }
     return Identity(
       ed.SigningKey(seed: base64Decode(parts[0])),
       PrivateKey(base64Decode(parts[1])),
       previous: [for (final k in parts.skip(2)) PrivateKey(base64Decode(k))],
       encSince: bar.length > 1 ? int.tryParse(bar[1]) ?? 0 : 0,
+      pqSeed: pq,
     );
   }
+
+  /// Graine (64 octets) de la clé post-quantique ML-KEM-768 (norme FIPS 203).
+  final Uint8List pqSeed;
+
+  /// Paire de clés ML-KEM-768 : (publique 1184 o, secrète 2400 o).
+  late final (Uint8List, Uint8List) _pq = PqcKem.kyber768.generateKeyPair(
+    Uint8List.fromList(pqSeed),
+  );
+
+  /// Ma clé publique post-quantique (base64), donnée à mes contacts.
+  String get pqId => base64Encode(_pq.$1);
+
+  /// Ouvre une capsule post-quantique (32 octets de secret partagé).
+  Uint8List pqOpen(Uint8List capsule) =>
+      PqcKem.kyber768.decapsulate(_pq.$2, capsule);
 
   final ed.SigningKey signing;
 
@@ -71,6 +99,7 @@ class Identity {
     PrivateKey.generate(),
     previous: [encryption, ...previous].take(keepOld).toList(),
     encSince: (now ?? DateTime.now()).millisecondsSinceEpoch,
+    pqSeed: pqSeed,
   );
 
   /// Toutes les clés qui peuvent ouvrir un message (actuelle d'abord, la
@@ -86,7 +115,7 @@ class Identity {
   );
 
   String get secretBase64 =>
-      '${[signing.seed.asTypedList, encryption.asTypedList, for (final k in previous) k.asTypedList].map(base64Encode).join('.')}|$encSince';
+      '${[signing.seed.asTypedList, encryption.asTypedList, for (final k in previous) k.asTypedList].map(base64Encode).join('.')}|$encSince|pq:${base64Encode(pqSeed)}';
 
   /// Identifiant public = clé de signature (base64).
   String get id => base64Encode(signing.verifyKey.asTypedList);
@@ -168,6 +197,8 @@ Map<String, String> sealPrivate({
   Map<String, dynamic>? media,
   String? zone,
   bool withKey = false,
+  String? recipientPq,
+  bool withPq = false,
 }) {
   final sig = me.sign(dmFields(me.id, recipientId, mid, text, ack, ts, media));
   final body = {
@@ -185,20 +216,76 @@ Map<String, String> sealPrivate({
     // Ma clé de chiffrement : la personne loin, qui n'a jamais reçu mon
     // annonce, peut quand même me répondre (accusé de réception).
     if (withKey) 'x': me.encId,
+    // Ma clé post-quantique : pour que la personne puisse m'écrire avec le
+    // double verrou (jointe tant qu'elle ne s'en sert pas encore).
+    if (withPq) 'q': me.pqId,
     'sig': sig,
   };
   final ephemeral = PrivateKey.generate();
+  var inner = body;
+  // Très gros message (photo avec beaucoup de morceaux) : le double verrou
+  // le rendrait trop gros pour le réseau, il garde le verrou X25519 seul.
+  if (recipientPq != null && utf8.encode(jsonEncode(body)).length <= 6000) {
+    // DOUBLE VERROU (hybride, comme Signal PQXDH / iMessage PQ3) : le
+    // message est d'abord fermé avec ML-KEM-768 (résiste aux futurs
+    // ordinateurs quantiques), puis avec X25519 comme avant. Pour lire, il
+    // faut casser les DEUX.
+    final (capsule, secret) = PqcKem.kyber768.encapsulate(
+      base64Decode(recipientPq),
+    );
+    final key = pqKey(secret, ephemeral.publicKey.asTypedList);
+    final nonce = _rand(24);
+    inner = {
+      'pq': base64Encode(capsule),
+      'n': base64Encode(nonce),
+      'c': base64Encode(
+        SecretBox(key)
+            .encrypt(utf8.encode(jsonEncode(body)), nonce: nonce)
+            .cipherText
+            .asTypedList,
+      ),
+    };
+  }
   final box = Box(
     myPrivateKey: ephemeral,
     theirPublicKey: PublicKey(base64Decode(recipientEncId)),
   );
-  final sealed = box
-      .encrypt(utf8.encode(jsonEncode(body)), nonce: _rand(24))
-      .asTypedList;
+  final sealed = box.encrypt(padJson(inner), nonce: _rand(24)).asTypedList;
   return {
     'e': base64Encode(ephemeral.publicKey.asTypedList),
     'c': base64Encode(sealed),
   };
+}
+
+/// Clé du verrou post-quantique : tirée du secret ML-KEM et de la clé
+/// jetable X25519 du message (les deux verrous sont liés l'un à l'autre).
+Uint8List pqKey(Uint8List secret, Uint8List ephemeralPublic) =>
+    Uint8List.fromList(
+      Hash.sha512(
+        Uint8List.fromList([
+          ...utf8.encode('FIWICHAT-PQ1'),
+          ...secret,
+          ...ephemeralPublic,
+        ]),
+      ).sublist(0, 32),
+    );
+
+/// Bourrage : tous les messages privés ont une taille ronde (256, 512, 1024,
+/// 2048, 4096, 6144 octets, puis par 512). Un espion ne peut plus deviner
+/// « oui » d'un long message, ni un accusé d'un vrai message, à la taille.
+Uint8List padJson(Map<String, dynamic> m) {
+  final raw = jsonEncode(m);
+  final len = utf8.encode(raw).length + 8; // ',"p":""'
+  final target = padTarget(len);
+  final padded = Map.of(m)..['p'] = ' ' * (target - len);
+  return utf8.encode(jsonEncode(padded));
+}
+
+int padTarget(int len) {
+  for (final b in const [256, 512, 1024, 2048, 4096, 6144]) {
+    if (len <= b) return b;
+  }
+  return (len + 511) ~/ 512 * 512;
 }
 
 class OpenedPrivate {
@@ -212,6 +299,8 @@ class OpenedPrivate {
     this.media,
     this.zone,
     this.encKey,
+    this.pqKey,
+    this.hybrid = false,
   ]);
   final String fromId, fromName;
   final String? text, mid, ack;
@@ -225,6 +314,12 @@ class OpenedPrivate {
 
   /// Clé de chiffrement de l'expéditeur (s'il l'a jointe), ou null.
   final String? encKey;
+
+  /// Clé post-quantique de l'expéditeur (s'il l'a jointe), ou null.
+  final String? pqKey;
+
+  /// Vrai si le message est arrivé avec le double verrou post-quantique.
+  final bool hybrid;
 }
 
 /// Essaie d'ouvrir un message privé. Renvoie null s'il n'est pas pour moi,
@@ -245,7 +340,20 @@ OpenedPrivate? openPrivate(Identity me, String e, String c) {
       } catch (_) {}
     }
     if (plain == null) return null;
-    final b = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
+    var b = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
+    var hybrid = false;
+    if (b['pq'] is String) {
+      // Double verrou : on ouvre aussi la capsule post-quantique.
+      final secret = me.pqOpen(base64Decode(b['pq'] as String));
+      final inner = SecretBox(pqKey(secret, their.asTypedList)).decrypt(
+        EncryptedMessage(
+          nonce: base64Decode(b['n'] as String),
+          cipherText: base64Decode(b['c'] as String),
+        ),
+      );
+      b = jsonDecode(utf8.decode(inner)) as Map<String, dynamic>;
+      hybrid = true;
+    }
     final src = b['src'] as String;
     final ts = (b['ts'] as num).toInt();
     final mid = b['mid'] as String?,
@@ -267,14 +375,19 @@ OpenedPrivate? openPrivate(Identity me, String e, String c) {
       mid,
       ack,
       media,
-      b['z'] is String && (b['z'] as String).length <= 24 ? b['z'] as String : null,
-      b['x'] is String && (b['x'] as String).length <= 64 ? b['x'] as String : null,
+      b['z'] is String && (b['z'] as String).length <= 24
+          ? b['z'] as String
+          : null,
+      b['x'] is String && (b['x'] as String).length <= 64
+          ? b['x'] as String
+          : null,
+      validPqKey(b['q']) ? b['q'] as String : null,
+      hybrid,
     );
   } catch (_) {
     return null;
   }
 }
-
 
 /// Clé de secours permanente (publique, base64) de l'identité [id] : la
 /// clé Ed25519 convertie en X25519 (u = (1 + y) / (1 - y) mod 2^255 - 19).
@@ -299,5 +412,15 @@ String? longTermEncId(String id) {
     return base64Encode(out);
   } catch (_) {
     return null;
+  }
+}
+
+/// Une clé publique ML-KEM-768 valide (1184 octets en base64).
+bool validPqKey(Object? k) {
+  if (k is! String || k.length != 1580) return false;
+  try {
+    return base64Decode(k).length == 1184;
+  } catch (_) {
+    return false;
   }
 }
