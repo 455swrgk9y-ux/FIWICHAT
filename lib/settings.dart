@@ -728,6 +728,10 @@ Future<void> wipeEverything({bool quit = true}) async {
         .invokeMethod<String>('mediaDir');
     if (dir != null) await Directory(dir).delete(recursive: true);
   } catch (_) {}
+  // Pont internet : la clé de l'adresse .onion aussi.
+  try {
+    await const MethodChannel('fiwichat/wifi').invokeMethod('torWipe');
+  } catch (_) {}
   await AppConfig.vault?.wipe();
   if (quit) exit(0);
 }

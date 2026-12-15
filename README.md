@@ -127,6 +127,30 @@ Wi-Fi et Bluetooth comme avant.
 - La région radio doit être réglée une fois avec l'appli Meshtastic (Europe :
   EU_868) ; sinon l'écran le signale.
 
+## Pont internet par Tor (en option, éteint au départ)
+
+Deux groupes FIWICHAT dans deux villes différentes peuvent être reliés si UN
+téléphone de chaque groupe a internet. Ce téléphone « pont » fait passer tout
+le maillage (salon général, privés, photos, vocaux) jusqu'au pont de l'autre
+groupe, à travers Tor. Les autres téléphones restent sans internet.
+
+On l'allume dans **Connexions > Pont internet par Tor**. Le pont affiche un
+code (`fiwichat-pont:ADRESSE.SECRET`) ; un seul des deux groupes colle le code
+de l'autre, et c'est relié dans les deux sens.
+
+- Tor tourne dans l'appli (bibliothèque `info.guardianproject:tor-android`,
+  `TorBridge.kt`). Chaque pont est un service caché `.onion` : personne ne voit
+  l'adresse IP de l'autre, et il n'y a aucun serveur FIWICHAT au milieu.
+- Le secret du code (100 bits) est demandé à chaque connexion ; « Nouveau
+  code » coupe les groupes reliés avec l'ancien.
+- Le pont est une liaison de plus du maillage (`lib/tor_bridge.dart`, type
+  `tor`) : il ne voit que des paquets déjà chiffrés et signés.
+- Routeur sans internet + données mobiles : FIWICHAT reste accroché au Wi-Fi,
+  et Tor sort quand même par les données mobiles grâce à un petit relais
+  SOCKS local (`SocksRelay.kt`).
+- Pont éteint ou internet coupé : la liaison disparaît, chaque groupe continue
+  comme avant.
+
 ## Installer sur Android
 
 L'APK (le fichier d'installation) est fabriqué automatiquement par GitHub :
