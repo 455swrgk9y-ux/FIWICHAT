@@ -122,7 +122,7 @@ String zoneOf(double lat, double lon) {
 /// Une liaison vers un voisin (Wi-Fi local, Nearby, ou invité dans le navigateur).
 abstract class Link {
   String get key;
-  String get kind; // 'wifi', 'proche', 'invite', 'lora'
+  String get kind; // 'wifi', 'proche', 'invite', 'lora', 'tor' (pont internet)
   void send(String frame);
 }
 
@@ -1464,8 +1464,10 @@ class MeshNode {
   }
 
   void _toLora(Map<String, dynamic> p, int hops, String fromLink) {
+    // Le pont internet (Tor) relie un groupe d'une autre ville : comme la
+    // radio, c'est souvent le seul chemin vers une zone lointaine.
     final lora = links.values.where(
-      (l) => l.kind == 'lora' && l.key != fromLink,
+      (l) => (l.kind == 'lora' || l.kind == 'tor') && l.key != fromLink,
     );
     if (lora.isEmpty) return;
     final f = jsonEncode(Map.of(p)..['h'] = hops + 1);

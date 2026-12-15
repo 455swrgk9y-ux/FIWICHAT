@@ -15,7 +15,9 @@ import 'guest_server.dart';
 import 'location.dart';
 import 'location_ui.dart';
 import 'lora_device.dart';
+import 'tor_bridge.dart';
 import 'lora_screen.dart';
+import 'pont_screen.dart';
 import 'media.dart';
 import 'mesh.dart';
 import 'radios.dart';
@@ -86,6 +88,10 @@ class AppServices {
 
   /// Boîtier LoRa (en option) : utilisé tout seul quand il est là.
   late final LoraBox lora = LoraBox(mesh);
+
+  /// Pont internet par Tor (en option, éteint au départ) : relie ce groupe à
+  /// un groupe FIWICHAT d'une autre ville.
+  late final TorBridge pont = TorBridge(mesh);
   final _notifs = FlutterLocalNotificationsPlugin();
   bool _notifsReady = false;
 
@@ -175,6 +181,9 @@ class AppServices {
     if (Platform.isAndroid) {
       try {
         await lora.start();
+      } catch (_) {}
+      try {
+        await pont.start();
       } catch (_) {}
     }
     await _watchRadios();
@@ -776,6 +785,8 @@ class _LinksBar extends StatelessWidget {
           chip(Icons.qr_code_2, 'Invités', mesh.linkCount('invite')),
           if (mesh.linkCount('lora') > 0)
             chip(Icons.settings_input_antenna, 'LoRa', mesh.linkCount('lora')),
+          if (mesh.linkCount('tor') > 0)
+            chip(Icons.public, 'Pont', mesh.linkCount('tor')),
           Icon(Icons.chevron_right, color: scheme.outline),
         ],
       ),
@@ -1173,6 +1184,7 @@ class ConnectionsScreen extends StatelessWidget {
                   count: mesh.linkCount('invite'),
                 ),
                 LoraCard(box: services.lora),
+                PontCard(bridge: services.pont),
                 const SizedBox(height: 8),
                 Card(
                   child: Padding(

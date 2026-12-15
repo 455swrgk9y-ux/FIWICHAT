@@ -46,6 +46,12 @@ android {
         }
     }
 
+    packaging {
+        // Tor : pas besoin de la version pour ordinateur (x86_64, émulateurs) ;
+        // l'appli reste plus légère.
+        jniLibs { excludes += "lib/x86_64/libtor.so" }
+    }
+
     buildTypes {
         release {
             // Sans la clé (sur un ordinateur de développeur), on signe avec la clé de test.
@@ -69,4 +75,6 @@ flutter {
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
     implementation("androidx.core:core:1.13.1")
+    // Tor dans l'appli, pour le pont internet (en option, éteint au départ).
+    implementation("info.guardianproject:tor-android:0.4.9.18.1")
 }

@@ -268,6 +268,20 @@ class MainActivity : FlutterActivity() {
                         applyPowerSave()
                         result.success(true)
                     }
+                    "torStart" -> result.success(
+                        TorBridge.start(
+                            applicationContext,
+                            call.argument<Int>("localPort") ?: 45461,
+                            call.argument<Int>("onionPort") ?: 45460,
+                        )
+                    )
+                    "torStop" -> { TorBridge.stop(); result.success(true) }
+                    "torWipe" -> { TorBridge.wipe(applicationContext); result.success(true) }
+                    "torStatus" -> Thread {
+                        val st = try { TorBridge.status() } catch (e: Exception) { mapOf("error" to "$e") }
+                        runOnUiThread { result.success(st) }
+                    }.start()
+                    "shareText" -> result.success(shareText(call.argument<String>("text") ?: ""))
                     "stopGuestHotspot" -> {
                         stopGuestHotspot()
                         result.success(true)
@@ -275,6 +289,18 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    /** Partage un petit texte (code de pont…) par SMS, messagerie, e-mail. */
+    private fun shareText(text: String): Boolean = try {
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        startActivity(Intent.createChooser(send, "Envoyer le code de pont"))
+        true
+    } catch (e: Exception) {
+        false
     }
 
     /** Numéro de cette version de FIWICHAT (augmente à chaque nouvelle version). */
