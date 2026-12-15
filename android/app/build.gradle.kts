@@ -6,7 +6,11 @@ plugins {
 
 android {
     namespace = "com.fiwichat.fiwichat"
-    compileSdk = 37
+    // 37.2 : exigé par Tor (tor-android) pour le pont internet. Ne change rien
+    // au comportement de l'appli (c'est targetSdk qui compte pour ça).
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
