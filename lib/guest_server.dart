@@ -6,6 +6,7 @@
 // que passer les paquets, il ne peut pas lire les messages privés.
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'guest_http.dart';
@@ -28,7 +29,11 @@ class GuestServer {
   GuestServer(this.mesh);
   final MeshNode mesh;
   HttpServer? _http;
-  GuestHotspot? hotspot;
+
+  /// Le Wi-Fi invité ouvert (ou null) : l'accueil le rappelle tant qu'il l'est.
+  final opened = ValueNotifier<GuestHotspot?>(null);
+  GuestHotspot? get hotspot => opened.value;
+  set hotspot(GuestHotspot? h) => opened.value = h;
   String? error;
 
   bool get active => hotspot != null;

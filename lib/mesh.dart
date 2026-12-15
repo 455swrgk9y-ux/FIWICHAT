@@ -1411,6 +1411,7 @@ class MeshNode {
     final hops = (p['h'] as num?)?.toInt() ?? 0;
     if (hops < 0) return;
     _catchingUp = p['bf'] == 1;
+    _rx = (frame, fromLink);
 
     // Les paquets mal signés ou trop vieux ne sont ni affichés ni relayés.
     final ok = switch (p['t']) {
@@ -1422,6 +1423,7 @@ class MeshNode {
       _ => false,
     };
     _catchingUp = false;
+    _rx = null;
     if (!ok) return;
     if (p['t'] == 'dm') _carryFrame(id, frame);
     if (p['t'] == 'ann' && hops == 0) _notePeer(fromLink, p['src'] as String);
@@ -1561,6 +1563,9 @@ class MeshNode {
   final Map<String, (double, DateTime)> _senderBuckets = {};
   static const double kSenderBurst = 20;
 
+  /// Crédit restant au dernier refus (pour savoir quand réessayer).
+  double _lastSenderTokens = 0;
+
   /// Durée pendant laquelle une personne compte comme « nouvelle ».
   static const Duration kNewcomer = Duration(minutes: 10);
 
@@ -1599,6 +1604,7 @@ class MeshNode {
     }
     if (t < 1) {
       _senderBuckets[key] = (t, now);
+      _lastSenderTokens = t;
       dropped++;
       return false;
     }
@@ -1760,7 +1766,46 @@ class MeshNode {
     return false;
   }
 
-  bool _later(Map<String, dynamic> p) => _forged(p);
+  /// Le paquet en cours de traitement et la liaison d'où il vient.
+  (String, String)? _rx;
+
+  /// Messages du salon refusés pour l'instant (expéditeur trop rapide) :
+  /// repris dès que son crédit revient (environ 1 s par message), au lieu
+  /// d'attendre le prochain rattrapage (jusqu'à 2 minutes). Avant, une photo
+  /// envoyée juste après une dizaine de messages arrivait 2 min plus tard.
+  /// Le frein ne change pas (toujours 1 par seconde) ; la file est bornée.
+  final Map<String, int> _laterPerSender = {};
+  int _laterTotal = 0;
+  static const int kLaterPerSender = 5;
+  static const int kLaterTotal = 200;
+
+  bool _later(Map<String, dynamic> p, {double tokens = 0}) {
+    final rx = _rx, src = p['src'];
+    if (rx != null &&
+        src is String &&
+        p['t'] == 'grp' &&
+        _timer != null &&
+        _laterTotal < kLaterTotal) {
+      final queued = _laterPerSender[src] ?? 0;
+      if (queued < kLaterPerSender) {
+        _laterPerSender[src] = queued + 1;
+        _laterTotal++;
+        final ms = ((1 - tokens) + queued) * 1000 + 50;
+        Timer(Duration(milliseconds: ms.ceil()), () {
+          _laterTotal--;
+          final left = (_laterPerSender[src] ?? 1) - 1;
+          if (left <= 0) {
+            _laterPerSender.remove(src);
+          } else {
+            _laterPerSender[src] = left;
+          }
+          if (_timer == null) return;
+          receive(rx.$1, rx.$2);
+        });
+      }
+    }
+    return _forged(p);
+  }
 
   final Map<String, DateTime> _lastResend = {};
 
@@ -1881,7 +1926,7 @@ class MeshNode {
     if (src == myId) return true;
     // Trop de messages d'un coup : refusé pour l'instant, mais pas oublié (il
     // pourra revenir par le rattrapage).
-    if (!_allowSender(src)) return _later(p);
+    if (!_allowSender(src)) return _later(p, tokens: _lastSenderTokens);
     // Déjà reçu (même après un redémarrage) : c'est un rejeu, on l'ignore.
     if ((conversations[kGroupId] ?? const []).any(
       (m) => m.mid == id && m.fromId == src,
