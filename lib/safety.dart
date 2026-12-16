@@ -51,6 +51,24 @@ String cleanName(String name) {
   return s;
 }
 
+/// Longueur max d'un pseudo (en unités UTF-16, comme le vérifient les autres
+/// téléphones et la page invité). Un emoji compte pour 2.
+const int kMaxPseudo = 30;
+
+/// Pseudo prêt à être annoncé : nettoyé et coupé à [kMaxPseudo] sans casser
+/// un emoji. Avant, un pseudo trop long (ou plein d'emojis) était refusé par
+/// tous les autres téléphones : la personne restait invisible.
+String pseudoOf(String raw) {
+  final s = cleanName(raw);
+  final out = StringBuffer();
+  for (final r in s.runes) {
+    final c = String.fromCharCode(r);
+    if (out.length + c.length > kMaxPseudo) break;
+    out.write(c);
+  }
+  return out.toString().trim();
+}
+
 /// Texte affiché : on retire seulement les caractères qui retournent le
 /// texte ou le cachent (le reste, emojis compris, ne bouge pas).
 final RegExp _bidi = RegExp('[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]');

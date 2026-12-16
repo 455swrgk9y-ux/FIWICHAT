@@ -400,8 +400,10 @@ class _StartScreenState extends State<StartScreen> {
       await _vault.writeSecret(id.secretBase64);
     }
     _identity = id;
-    final saved = prefs.getString('name');
-    if (saved != null && saved.isNotEmpty) {
+    // Ancien pseudo trop long (ou fait seulement d'emojis) : on le remet
+    // dans les limites, sinon les autres téléphones le refusent.
+    final saved = pseudoOf(prefs.getString('name') ?? '');
+    if (saved.isNotEmpty) {
       _name.text = saved;
       await _go();
       return;
@@ -420,8 +422,13 @@ class _StartScreenState extends State<StartScreen> {
   }
 
   Future<void> _go() async {
-    final name = _name.text.trim();
-    if (name.isEmpty) return;
+    final name = pseudoOf(_name.text);
+    if (name.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Choisis un pseudo avec des lettres.')),
+      );
+      return;
+    }
     setState(() => _loading = true);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('name', name);
@@ -474,6 +481,7 @@ class _StartScreenState extends State<StartScreen> {
                       TextField(
                         controller: _name,
                         autofocus: true,
+                        inputFormatters: [Utf16Limit(kMaxPseudo)],
                         textCapitalization: TextCapitalization.words,
                         decoration: const InputDecoration(
                           labelText: 'Ton pseudo',
@@ -550,6 +558,8 @@ class HomeScreen extends StatelessWidget {
                     builder: (ctx) => SettingsScreen(
                       encrypted: services.vault?.encrypted ?? false,
                       onRouter: () => openRouterScreen(ctx, services),
+                      myName: () => '${mesh.myName} #${mesh.myTag}',
+                      onRename: (c) => changePseudo(c, services),
                       onShowIntro: () => Navigator.of(ctx).push(
                         MaterialPageRoute(
                           builder: (c2) => OnboardingScreen(
@@ -600,6 +610,7 @@ class HomeScreen extends StatelessWidget {
                 child: _LinksBar(mesh: mesh),
               ),
               _UpdateBanner(services: services),
+              _GuestOpenBanner(services: services),
               _RadiosBanner(services: services),
               _RouterAlert(services: services),
               _SmallGroupCard(services: services),
@@ -879,6 +890,42 @@ class _UpdateBanner extends StatelessWidget {
       },
     );
   }
+}
+
+/// Rappel sur l'accueil : le Wi-Fi invité FIWICHAT est encore ouvert (il
+/// use la batterie et empêche le Wi-Fi d'économiser). Le fermer en un geste.
+class _GuestOpenBanner extends StatelessWidget {
+  const _GuestOpenBanner({required this.services});
+  final AppServices services;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<GuestHotspot?>(
+    valueListenable: services.guests.opened,
+    builder: (context, h, _) {
+      if (h == null) return const SizedBox.shrink();
+      return Card(
+        key: const Key('guest-open-banner'),
+        margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+        color: Theme.of(context).colorScheme.secondaryContainer,
+        child: ListTile(
+          leading: const Icon(Icons.wifi_tethering),
+          title: Text('Wi-Fi invité ouvert : ${h.ssid}'),
+          subtitle: Text(
+            '${services.mesh.linkCount('invite')} invité(s) dans le navigateur. '
+            'Ferme-le quand tu n\'en as plus besoin (batterie).',
+          ),
+          trailing: TextButton(
+            key: const Key('guest-close'),
+            onPressed: services.guests.closeHotspot,
+            child: const Text('Fermer'),
+          ),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => GuestScreen(services: services)),
+          ),
+        ),
+      );
+    },
+  );
 }
 
 /// Petit groupe coupé du reste de la ville : dit que les messages attendent
@@ -1171,8 +1218,10 @@ class ConnectionsScreen extends StatelessWidget {
                   icon: Icons.location_on,
                   title: 'Localisation',
                   detail:
-                      'Android l\'exige pour chercher les appareils proches. FIWICHAT '
-                      'n\'utilise pas ta position et ne l\'envoie à personne.',
+                      'Android l\'exige pour chercher les appareils proches. Ta position '
+                      'exacte n\'est envoyée que si tu la partages toi-même. Pour faire '
+                      'voyager les messages loin, FIWICHAT dit seulement dans quel '
+                      'quartier tu es (une zone d\'environ 250 m).',
                   on: r.locationOn,
                   fix: 'location',
                 ),
@@ -1892,6 +1941,18 @@ class _ChatScreenState extends State<ChatScreen> {
                         textCapitalization: TextCapitalization.sentences,
                         minLines: 1,
                         maxLines: 4,
+                        // Les autres téléphones refusent un message plus
+                        // long : on bloque ici (le compteur apparaît vers la fin).
+                        inputFormatters: [Utf16Limit(kMaxText)],
+                        buildCounter:
+                            (
+                              context, {
+                              required currentLength,
+                              required isFocused,
+                              maxLength,
+                            }) => _text.text.length > kMaxText - 200
+                            ? Text('${_text.text.length} / $kMaxText')
+                            : null,
                         decoration: InputDecoration(
                           hintText: 'Écris un message',
                           filled: true,
@@ -2733,6 +2794,47 @@ class _QrInstallScreenState extends State<QrInstallScreen> {
 
 // ======================= Connexion manuelle =======================
 
+/// Fenêtre « Nouveau pseudo ». Renvoie un message d'erreur à afficher, ou
+/// null (changé, ou annulé).
+Future<String?> changePseudo(BuildContext context, AppServices services) async {
+  final ctrl = TextEditingController(text: services.mesh.myName);
+  final name = await showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Nouveau pseudo'),
+      content: TextField(
+        key: const Key('pseudo-field'),
+        controller: ctrl,
+        autofocus: true,
+        inputFormatters: [Utf16Limit(kMaxPseudo)],
+        onSubmitted: (v) => Navigator.pop(ctx, v),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: const Text('Annuler'),
+        ),
+        FilledButton(
+          key: const Key('pseudo-ok'),
+          onPressed: () => Navigator.pop(ctx, ctrl.text),
+          child: const Text('OK'),
+        ),
+      ],
+    ),
+  );
+  if (name == null) return null;
+  final n = pseudoOf(name);
+  if (n.isEmpty) return 'Choisis un pseudo avec des lettres.';
+  if (n == services.mesh.myName) return null;
+  if (services.mesh.nameUsedByOther(n)) {
+    return '« $n » est déjà pris par quelqu\'un à portée. Choisis un autre pseudo.';
+  }
+  services.mesh.rename(n);
+  final prefs = await SharedPreferences.getInstance();
+  await prefs.setString('name', n);
+  return null;
+}
+
 class ManualConnectDialog extends StatefulWidget {
   const ManualConnectDialog({super.key, required this.services});
   final AppServices services;
@@ -2745,42 +2847,8 @@ class _ManualConnectDialogState extends State<ManualConnectDialog> {
   String? _result;
 
   Future<void> _rename() async {
-    final ctrl = TextEditingController(text: widget.services.mesh.myName);
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Nouveau pseudo'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          maxLength: 30,
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Annuler'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
-    );
-    final n = name?.trim() ?? '';
-    if (n.isEmpty) return;
-    if (widget.services.mesh.nameUsedByOther(n)) {
-      setState(
-        () => _result =
-            '« $n » est déjà pris par quelqu\'un à portée. Choisis un autre pseudo.',
-      );
-      return;
-    }
-    widget.services.mesh.rename(n);
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('name', n);
-    if (mounted) setState(() {});
+    final err = await changePseudo(context, widget.services);
+    if (mounted) setState(() => _result = err);
   }
 
   @override
@@ -2852,6 +2920,32 @@ class _ManualConnectDialogState extends State<ManualConnectDialog> {
           child: const Text('Se connecter'),
         ),
       ],
+    );
+  }
+}
+
+/// Limite la longueur d'un texte tapé ou collé, comptée comme la comptent
+/// les autres téléphones (un emoji compte pour 2), sans couper un emoji.
+class Utf16Limit extends TextInputFormatter {
+  Utf16Limit(this.max);
+  final int max;
+
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    if (newValue.text.length <= max) return newValue;
+    final out = StringBuffer();
+    for (final r in newValue.text.runes) {
+      final c = String.fromCharCode(r);
+      if (out.length + c.length > max) break;
+      out.write(c);
+    }
+    final t = out.toString();
+    return TextEditingValue(
+      text: t,
+      selection: TextSelection.collapsed(offset: t.length),
     );
   }
 }

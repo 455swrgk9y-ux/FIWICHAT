@@ -71,5 +71,11 @@
             <action android:name="android.intent.action.SEND"/>
             <data android:mimeType="*/*"/>
         </intent>
+        <!-- Envoyer l'appli ET son mode d'emploi (2 fichiers) : sans cette
+             ligne, Android 11+ cache Quick Share / Bluetooth et seul l'APK part. -->
+        <intent>
+            <action android:name="android.intent.action.SEND_MULTIPLE"/>
+            <data android:mimeType="*/*"/>
+        </intent>
     </queries>
 </manifest>

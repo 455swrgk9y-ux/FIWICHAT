@@ -504,7 +504,15 @@ class SettingsScreen extends StatefulWidget {
     this.encrypted = true,
     this.onShowIntro,
     this.onRouter,
+    this.myName,
+    this.onRename,
   });
+
+  /// Mon pseudo et mon code, ex. « Ana #a1b2c3 ».
+  final String Function()? myName;
+
+  /// Ouvre « Nouveau pseudo » ; renvoie un message d'erreur, ou null.
+  final Future<String?> Function(BuildContext context)? onRename;
 
   /// Vrai si l'historique est chiffré sur ce téléphone.
   final bool encrypted;
@@ -559,6 +567,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
       body: ListView(
         padding: const EdgeInsets.only(bottom: 32),
         children: [
+          if (widget.onRename != null) ...[
+            const _Header('Toi'),
+            ListTile(
+              key: const Key('settings-rename'),
+              leading: const Icon(Icons.badge_outlined),
+              title: Text(widget.myName?.call() ?? 'Ton pseudo'),
+              subtitle: const Text('Changer de pseudo'),
+              onTap: () async {
+                final err = await widget.onRename!(context);
+                if (!mounted) return;
+                setState(() {});
+                if (err != null) _toast(err);
+              },
+            ),
+          ],
           const _Header('Taille du texte'),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
